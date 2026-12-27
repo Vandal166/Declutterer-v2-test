@@ -1,6 +1,6 @@
 # Declutterer v2: decisions
 
-Draft 8, 27 December 2026. This is the overview. `design.md` holds the detailed behaviour and `CONTEXT.md` the glossary.
+Draft 9, 27 December 2026. This is the overview. `design.md` holds the detailed behaviour and `CONTEXT.md` the glossary.
 
 ## Goal
 
@@ -29,13 +29,13 @@ Win back space from six years of clutter on a ~500 GB NVMe disk.
 |---|---|---|
 | Exact duplicates | Same size, then same full BLAKE3 hash, within the scan root | Never |
 | Build output | `target`, `bin`/`obj`, `node_modules`, `.venv` | With project context, except under AppData or a profile dot-folder. A name-only match is not |
-| Caches | npm, pip and NuGet cache roots, Cargo `registry/cache` and `registry/src` | With a recognised location and context |
-| Old downloads | Items in your Downloads folder older than 60 days | Never |
+| Caches | npm, pip and NuGet cache roots, Cargo `registry/cache` and `registry/src` | Exact root confirmed by tool configuration or documented default; no project marker needed |
+| Old downloads | Each direct child of Downloads with an effective date over 60 days old; folders use the newest contained file's effective date | Never |
 
 - Docker and WSL virtual disks appear as information only: their size and the commands that shrink them. They are never deleted or selectable.
 - Installer and archive detection waits until after v1. Old installers and archives in Downloads still appear as old downloads.
 - Protected Windows and installed-app folders count toward sizes but surface nothing, unless you pick that exact folder as the root (safeguard 7 is the exception). Per-user app installs and extension roots, including Cursor, VS Code, and VS Code Insiders, are protected. Protected copies in a duplicate group are shown but cannot be selected.
-- Locally present candidates in recognized sync roots, including OneDrive, are never pre-ticked. Cleanup warns that deleting them propagates to the cloud and other devices. Cloud-only files are never candidates or read.
+- Recognize OneDrive and provider roots exposed through Windows sync metadata. Locally present candidates in recognized roots are never pre-ticked, and cleanup warns that deleting them propagates to the cloud and other devices. Cloud-only placeholders are never candidates or read. Providers without detectable Windows sync metadata are not automatically recognized in v1 and may follow ordinary candidate rules.
 - Hard links are aliases, not duplicates.
 - Each candidate shows its class, evidence and recoverable size. No junk scores.
 
@@ -67,13 +67,11 @@ Win back space from six years of clutter on a ~500 GB NVMe disk.
 6. On a drive with no Recycle Bin, the app says so before you choose how to delete.
 7. `C:\Windows\Installer` and `C:\ProgramData\Package Cache` stay locked, whatever folder you scan.
 8. A partially selected duplicate group requires at least one currently present, unticked member still matching the scan digest; check further unticked members as needed and skip the selected members if none can be verified. Selecting every eligible member is an explicit all-copy choice and needs no unticked keeper.
-9. Locally present candidates in recognized synced locations, including OneDrive, are never pre-ticked. Cleanup warns that deleting them propagates to the cloud and other devices.
+9. OneDrive and other sync roots exposed through Windows metadata are recognized. Locally present candidates in those roots are never pre-ticked; cleanup warns that deleting them propagates to the cloud and other devices. Cloud-only placeholders are never candidates or read. Sync providers without detectable Windows metadata are not automatically recognized and may follow ordinary candidate rules.
 
 ## Open
 
-### Old download details
-
-Proposed: the 60 days count from the later of the created and modified dates, so a file unpacked yesterday is not old. Each item directly inside Downloads is one row, and a folder is as new as its newest file.
+No v1 product decisions are currently open. App naming remains a separate branding choice.
 
 ## Tech stack (Proposed, apart from Rust and egui)
 

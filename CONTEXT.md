@@ -33,7 +33,10 @@ A set of exact duplicates found under one selected scan root, shown together so 
 A second filesystem path to the same underlying file on a volume. It is an alternate name for one stored file, not a separate duplicate copy that necessarily saves space when removed.
 
 ### Strong, explainable evidence
-Specific facts that support why a candidate was surfaced or preselected, such as verified byte-identical content or a recognized build-output path with project context. Avoid opaque junk scores.
+Specific facts that support why a candidate was surfaced or preselected, such as verified byte-identical content, an exact cache root confirmed by its owning tool, or a recognized build-output path with matching project context. Avoid opaque junk scores.
+
+### Cache root
+A specific folder used by a developer tool to store reusable data. A cache can be preselected only when its exact path is confirmed by that tool's configuration or documented default; it does not need a neighboring project file. Do not treat a broad parent folder as a cache.
 
 ### Build output
 Recognized generated project directories such as `target`, `bin`/`obj`, `node_modules`, and `.venv`. An exact `target`, `bin`, or `obj` name is enough to surface a candidate, but a name-only match stays unchecked. Surfacing one for review does not imply it is safe to remove in every context; the user decides.
@@ -45,7 +48,13 @@ In the existing Declutterer, repeated metadata checks of watched folders over ti
 A navigable circular view of folder sizes that provides disk-usage context for a scan. It does not create arbitrary cleanup candidates; cleanup selection comes from the classified candidate list.
 
 ### Old download
-An item in the user's Downloads folder that is older than 60 days. It is a cleanup candidate and is never preselected.
+An item directly inside the user's Downloads folder whose effective date is more than 60 days old. The effective date is the later of its creation and modification dates. Each direct child is one row; a folder's effective date is the newest effective date among its contained files. Old downloads are never preselected.
+
+### Recognized sync root
+A folder that Windows sync metadata identifies as managed by a sync provider. V1 recognizes OneDrive and other provider roots exposed through that metadata. A provider without detectable Windows sync metadata is not automatically recognized.
+
+### Cloud-only placeholder
+A file identified by Windows metadata as cloud-resident rather than locally resident. It is not offered as a candidate and its contents are not read or hashed.
 
 ### Tool-managed disk
 A Docker or WSL virtual disk. Its size is shown with the commands that shrink it, but it is not a cleanup candidate and cannot be selected.
