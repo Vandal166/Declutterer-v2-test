@@ -1,34 +1,50 @@
 # Declutterer v2 — walker check
 
 This is a small, Windows-only, read-only benchmark for evaluating the dua-core
-7.1.0 walker source. The byte-for-byte identical \`dua-core\` 0.2.0 registry
-release declares the \`unstable\` feature needed to expose its Windows attribute
+7.1.0 walker source. The byte-for-byte identical `dua-core` 0.2.0 registry
+release declares the `unstable` feature needed to expose its Windows attribute
 API.
 
 ## Run it on C:
 
-Install Rust 1.88 or newer and the Windows MSVC build tools. From the repository
-root, open PowerShell and run:
+Install Rust 1.88 or newer and the Windows MSVC build tools. Open PowerShell
+**as Administrator**, change to the repository root, and run:
 
 ~~~powershell
 cargo run --release -- C:\\
 ~~~
 
-Use the same whole-drive scope in WizTree. Run both tools with the same Windows
-account and elevation level. For NTFS, run WizTree as Administrator: its fast
-scan reads the Master File Table (MFT) directly, and elevated mode is also
-required for its hard-link detection. The walker uses directory traversal, so
-the elapsed-time comparison is an end-to-end comparison of two different scan
-methods, not a like-for-like measurement of the same algorithm. See the
-[WizTree FAQ](https://diskanalyzer.com/faq) and
-[WizTree overview](https://diskanalyzer.com/about).
+Run WizTree as Administrator too, selecting the whole C: drive. On NTFS, its
+high-speed scan reads the Master File Table (MFT) directly; administrator
+rights are also required for hard-link detection. The walker instead performs
+directory traversal. This is a practical comparison of two tools' end-to-end
+scan times, not a comparison of the same scanning algorithm. See the
+[WizTree FAQ](https://diskanalyzer.com/faq).
 
-Record each elapsed time from the same machine and session. In WizTree, compare
-its **Allocated** value with the walker's allocated file-object size, and its
-**Size** value with the walker's logical file-object size. Do not compare the
-WizTree drive-level **Space Used** figure directly with the walker's file
-totals: file totals do not include all NTFS filesystem metadata. Hard-link
-allocated totals in WizTree are deduplicated when it is run as Administrator.
+Run each tool three times, sequentially rather than concurrently, with no large
+disk activity in between. Record all three times and compare the medians. Use
+the same scope and elevation level every time. Note whether WizTree reports an
+MFT scan; if it falls back to Windows API scanning, record that too.
+
+## Compare the results
+
+Use WizTree's **Allocated** total as the primary storage comparison against the
+walker's **allocated size (unique file objects)**. Use WizTree's **Size** only
+as a secondary logical-size reference: the walker deduplicates hard links for
+both size totals, whereas WizTree specifically documents hard-link
+deduplication for allocated totals. Therefore, logical totals may differ even
+when both tools see the same paths.
+
+Do not compare WizTree's drive-level **Space Used** directly with the walker's
+file totals. WizTree notes that some NTFS metadata, such as directory indexes
+and file security information, is not included in its file totals.
+
+Compare file/folder counts as approximate coverage indicators, not exact
+acceptance values. The walker prunes symbolic links, junctions, other reparse
+point directories, and cloud/recall-marked directories. Its counts also depend
+on successful metadata and directory enumeration; record every error count.
+The prior unprivileged run reported directory-enumeration errors, so rerun the
+walker elevated before using its results as the comparison baseline.
 
 The program reports elapsed seconds, folder and file-path counts, unique
 file-object count, logical and allocated file bytes, directory metadata bytes,
@@ -60,17 +76,13 @@ Compressed and sparse samples are reported only when matching files already
 exist on the scanned drive. A missing sample is reported as "(none found on
 this drive)"; the benchmark does not create fixtures on the scanned drive.
 
-## Comparing the result
+## Record the comparison
 
-Compare like with like: the same drive, whole-drive scope, permission level,
-and a reasonably quiet machine. Record the WizTree elapsed time next to the
-walker elapsed time in
-.scratch/declutterer-v2/issues/01-walker-check.md.
-
-Allocated size is the primary storage figure; logical size is reported
-separately. A hard-link group contributes one file object's sizes, not one
-contribution per path. Counts and byte totals are based on entries for which
-the walker supplied metadata; any metadata or enumeration errors are shown.
+Record the WizTree version, scan date, Windows elevation level, whether MFT
+scanning was used, and all three elapsed times in
+.scratch/declutterer-v2/issues/01-walker-check.md. Record the walker error
+counts beside its totals. Do not include private file paths or volume/file IDs
+in public notes.
 
 The walker check is an experiment, not a production dependency decision. Decide
 whether to adopt dua-core only after reviewing the C: measurements and the
