@@ -1,8 +1,8 @@
 # Declutterer v2 — walker check
 
 This is a small, Windows-only, read-only benchmark for evaluating the dua-core
-7.1.0 walker source. The byte-for-byte identical `dua-core` 0.2.0 registry
-release declares the `unstable` feature needed to expose its Windows attribute
+7.1.0 walker source. The byte-for-byte identical \`dua-core\` 0.2.0 registry
+release declares the \`unstable\` feature needed to expose its Windows attribute
 API.
 
 ## Run it on C:
@@ -11,21 +11,35 @@ Install Rust 1.88 or newer and the Windows MSVC build tools. From the repository
 root, open PowerShell and run:
 
 ~~~powershell
-cargo run --release -- 'C:\'
+cargo run --release -- C:\\
 ~~~
 
-Use the same scope in WizTree (the whole C: drive), and run both tools under the
-same user/permission level. Record each elapsed time from the same machine and
-session. The program reports elapsed seconds, folder and file-path counts,
-unique file-object count, logical and allocated file bytes, directory metadata
-bytes, combined totals, hard-link aliases, skipped reparse points, and
+Use the same whole-drive scope in WizTree. Run both tools with the same Windows
+account and elevation level. For NTFS, run WizTree as Administrator: its fast
+scan reads the Master File Table (MFT) directly, and elevated mode is also
+required for its hard-link detection. The walker uses directory traversal, so
+the elapsed-time comparison is an end-to-end comparison of two different scan
+methods, not a like-for-like measurement of the same algorithm. See the
+[WizTree FAQ](https://diskanalyzer.com/faq) and
+[WizTree overview](https://diskanalyzer.com/about).
+
+Record each elapsed time from the same machine and session. In WizTree, compare
+its **Allocated** value with the walker's allocated file-object size, and its
+**Size** value with the walker's logical file-object size. Do not compare the
+WizTree drive-level **Space Used** figure directly with the walker's file
+totals: file totals do not include all NTFS filesystem metadata. Hard-link
+allocated totals in WizTree are deduplicated when it is run as Administrator.
+
+The program reports elapsed seconds, folder and file-path counts, unique
+file-object count, logical and allocated file bytes, directory metadata bytes,
+combined totals, hard-link aliases, skipped reparse points, and
 cloud/recall-marked metadata.
 
 To build a standalone executable:
 
 ~~~powershell
 cargo build --release
-.\target\release\walker-check.exe 'C:\'
+.\target\release\walker-check.exe C:\\
 ~~~
 
 ## Read-only boundary
