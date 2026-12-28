@@ -43,13 +43,16 @@ Compare file/folder counts as approximate coverage indicators, not exact
 acceptance values. The walker prunes symbolic links, junctions, other reparse
 point directories, and cloud/recall-marked directories. Its counts also depend
 on successful metadata and directory enumeration; record every error count.
-The prior unprivileged run reported directory-enumeration errors, so rerun the
-walker elevated before using its results as the comparison baseline.
+The elevated C: trial still reported 17 directory-enumeration access-denied
+errors, so its counts and totals remain a partial view. Do not weaken ACLs or
+security controls to force a zero-error scan.
 
 The program reports elapsed seconds, folder and file-path counts, unique
 file-object count, logical and allocated file bytes, directory metadata bytes,
 combined totals, hard-link aliases, skipped reparse points, and
-cloud/recall-marked metadata.
+cloud/recall-marked metadata. A zero OFFLINE/RECALL count is not proof that no
+cloud placeholders exist: the current spike reports generic reparse-point
+attributes but does not yet classify provider/cloud reparse tags.
 
 To build a standalone executable:
 
@@ -70,7 +73,8 @@ when summing sizes. Symbolic links and junctions reported as links are not
 followed. Other reparse-point directories are also pruned conservatively.
 Entries carrying OFFLINE, RECALL_ON_OPEN, or RECALL_ON_DATA_ACCESS are
 reported as cloud/recall-marked; their contents are never opened, and
-cloud-marked directories are not traversed.
+cloud-marked directories are not traversed. Underlying provider reparse tags
+are not yet inspected, so cloud-specific detection remains a known limitation.
 
 Compressed and sparse samples are reported only when matching files already
 exist on the scanned drive. A missing sample is reported as "(none found on
@@ -81,8 +85,8 @@ this drive)"; the benchmark does not create fixtures on the scanned drive.
 Record the WizTree version, scan date, Windows elevation level, whether MFT
 scanning was used, and all three elapsed times in
 .scratch/declutterer-v2/issues/01-walker-check.md. Record the walker error
-counts beside its totals. Do not include private file paths or volume/file IDs
-in public notes.
+counts beside its totals. Do not include private file paths, account names,
+volume/file IDs, or security identifiers in public notes.
 
 The walker check is an experiment, not a production dependency decision. Decide
 whether to adopt dua-core only after reviewing the C: measurements and the
