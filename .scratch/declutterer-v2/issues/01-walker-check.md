@@ -34,7 +34,7 @@ exposes the Windows file-attribute API used by the spike.
 Build and run from an elevated PowerShell window on Windows (Rust 1.88+):
 
 ~~~powershell
-cargo run --release -- C:\\
+cargo run --release -- C:\
 ~~~
 
 Run WizTree as Administrator on the same whole C: drive. On NTFS, its
@@ -66,7 +66,7 @@ before comparing with elevated WizTree.
 | Measurement | Walker check | WizTree |
 | --- | --- | --- |
 | Date / machine | Recorded locally | Pending |
-| Scope | C:\\ (whole drive) | C:\\ (whole drive) |
+| Scope | C:\ (whole drive) | C:\ (whole drive) |
 | Elevation | Prior run: not confirmed elevated | Administrator |
 | MFT scan | Directory traversal | Pending |
 | Elapsed time (3 runs + median) | Pending elevated rerun | Pending |
