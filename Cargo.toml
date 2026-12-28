@@ -7,4 +7,4 @@ publish = false
 description = "Read-only dua-core filesystem walker spike for Declutterer v2"
 
 [dependencies]
-dua-core = { version = "=7.1.0", features = ["unstable"] }
+dua-core = { version = "=0.2.0", features = ["unstable"] }

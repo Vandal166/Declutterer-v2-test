@@ -11,7 +11,7 @@ mod app {
 
     const MAX_SAMPLES: usize = 12;
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct FileSample {
         path: String,
         logical: u64,
@@ -140,11 +140,11 @@ mod app {
             };
             if attributes.contains(FileAttributes::COMPRESSED) {
                 self.compressed_files += 1;
-                push_file_sample(&mut self.compressed_samples, sample);
+                push_file_sample(&mut self.compressed_samples, &sample);
             }
             if attributes.contains(FileAttributes::SPARSE_FILE) {
                 self.sparse_files += 1;
-                push_file_sample(&mut self.sparse_samples, sample);
+                push_file_sample(&mut self.sparse_samples, &sample);
             }
         }
 
@@ -186,7 +186,7 @@ mod app {
 
         fn print(&self, root: &Path, elapsed_seconds: f64, workers: usize) {
             println!();
-            println!("=== dua-core 7.1.0 walker check ===");
+            println!("=== dua-core 0.2.0 (7.1.0 source) walker check ===");
             println!("Root: {}", root.display());
             println!("Mode: read-only metadata traversal; no file contents opened");
             println!("Workers: {workers}");
@@ -333,9 +333,9 @@ mod app {
         }
     }
 
-    fn push_file_sample(samples: &mut Vec<FileSample>, sample: FileSample) {
+    fn push_file_sample(samples: &mut Vec<FileSample>, sample: &FileSample) {
         if samples.len() < MAX_SAMPLES {
-            samples.push(sample);
+            samples.push(sample.clone());
         }
     }
 

@@ -19,7 +19,10 @@
 
 ### Implementation prepared
 
-Added a Windows-only walker-check console program at the repository root, pinned to dua-core = 7.1.0.
+Added a Windows-only walker-check console program at the repository root. It
+uses `dua-core = 0.2.0` with the `unstable` feature because the byte-for-byte
+identical 7.1.0 source release does not declare that Cargo feature. This
+exposes the Windows file-attribute API used by the spike.
 
 - Uses the walker's native metadata for logical size, allocated size, volume/file IDs, Windows attributes, and entry types. Reports unique file-object sizes separately from directory metadata and includes both in a combined total.
 - Counts hard-link aliases as one stored file when totaling sizes, while retaining a sample of the two names and shared file ID.

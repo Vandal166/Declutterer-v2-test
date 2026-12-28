@@ -1,7 +1,9 @@
 # Declutterer v2 — walker check
 
-This is a small, Windows-only, read-only benchmark for evaluating the proposed
-dua-core 7.1.0 filesystem walker before the application depends on it.
+This is a small, Windows-only, read-only benchmark for evaluating the dua-core
+7.1.0 walker source. The byte-for-byte identical `dua-core` 0.2.0 registry
+release declares the `unstable` feature needed to expose its Windows attribute
+API.
 
 ## Run it on C:
 
