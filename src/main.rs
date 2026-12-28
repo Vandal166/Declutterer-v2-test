@@ -109,7 +109,7 @@ mod app {
                 push_sample(&mut self.cloud_samples, path.display().to_string());
             }
 
-            // Unknown reparse-point directories are reported and pruned conservatively.
+            // Other reparse-point entries are reported; directories are pruned conservatively.
             if attributes.contains(FileAttributes::REPARSE_POINT) {
                 self.other_reparse_points += 1;
                 push_sample(&mut self.reparse_samples, path.display().to_string());
@@ -224,7 +224,10 @@ mod app {
             );
             println!();
             println!("Symbolic links/junctions skipped: {}", self.skipped_links);
-            println!("Other reparse points pruned: {}", self.other_reparse_points);
+            println!(
+                "Other reparse-point entries (directories not descended): {}",
+                self.other_reparse_points
+            );
             println!("Cloud/recall-marked entries (metadata only): {}", self.cloud_entries);
             println!("Cloud/recall-marked file paths: {}", self.cloud_file_paths);
             println!("Metadata errors: {}", self.metadata_errors);

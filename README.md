@@ -15,8 +15,9 @@ cargo run --release -- 'C:\'
 Use the same scope in WizTree (the whole C: drive), and run both tools under the
 same user/permission level. Record each elapsed time from the same machine and
 session. The program reports elapsed seconds, folder and file-path counts,
-unique file-object count, logical bytes, allocated bytes, hard-link aliases,
-skipped reparse points, and cloud/recall-marked metadata.
+unique file-object count, logical and allocated file bytes, directory metadata
+bytes, combined totals, hard-link aliases, skipped reparse points, and
+cloud/recall-marked metadata.
 
 To build a standalone executable:
 

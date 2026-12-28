@@ -21,7 +21,7 @@
 
 Added a Windows-only walker-check console program at the repository root, pinned to dua-core = 7.1.0.
 
-- Uses the walker's native metadata for logical size, allocated size, volume/file IDs, Windows attributes, and entry types.
+- Uses the walker's native metadata for logical size, allocated size, volume/file IDs, Windows attributes, and entry types. Reports unique file-object sizes separately from directory metadata and includes both in a combined total.
 - Counts hard-link aliases as one stored file when totaling sizes, while retaining a sample of the two names and shared file ID.
 - Prunes symbolic links, junctions, all other reparse-point directories, and cloud/recall-marked directories before descent. Cloud/recall-marked entries are identified from metadata only; no file contents are opened.
 - Prints compressed and sparse file samples when such files already exist on the scanned drive. It does not create test files.
