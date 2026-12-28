@@ -49,9 +49,10 @@ Compare file/folder counts as approximate coverage indicators, not exact
 acceptance values. The walker prunes symbolic links, junctions, other reparse
 point directories, and cloud/recall-marked directories. Its counts also depend
 on successful metadata and directory enumeration; record every error count.
-The elevated C: trial still reported 17 directory-enumeration access-denied
-errors, so its counts and totals remain a partial view. Do not weaken ACLs or
-security controls to force a zero-error scan.
+The latest three-run elevated C: trial had a walker median of 5.282 s versus
+WizTree's 5.44 s median. The walker still reported 17 directory-enumeration
+access-denied errors in each run, so its counts and totals remain a partial
+view. Do not weaken ACLs or security controls to force a zero-error scan.
 
 The program reports elapsed seconds, folder and file-path counts, unique
 file-object count, logical and allocated file bytes, directory metadata bytes,
