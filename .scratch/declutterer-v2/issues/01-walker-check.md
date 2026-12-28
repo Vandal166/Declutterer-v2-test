@@ -4,16 +4,16 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** awaiting-WizTree-comparison
+**Status:** measurements-recorded; follow-up-review-required
 
 **Spec:** .scratch/declutterer-v2/spec.md. Where older docs differ, the spec applies.
 
-- [ ] The program only reads: it never writes, moves or deletes anything on the drive it walks.
-- [ ] It reports total time, file and folder counts, and total allocated and logical size.
-- [ ] A run over C: is recorded next to WizTree's time on the same drive.
-- [ ] Allocated size is checked for a compressed file and a sparse file.
-- [ ] Hard-linked names are identified as one file, junctions are not followed, and cloud files are identified without being downloaded.
-- [ ] The findings and the decision on adopting the walker are recorded under Comments.
+- [x] The program only reads: it never writes, moves or deletes anything on the drive it walks.
+- [x] It reports total time, file and folder counts, and total allocated and logical size.
+- [x] An elevated C: run and WizTree result are recorded below; completeness caveats remain.
+- [x] Compressed and sparse file attributes and allocation samples were found.
+- [x] Hard-linked names are identified as one file and junctions are not followed. Cloud-placeholder identification remains unverified.
+- [ ] The final adoption decision is recorded after the follow-up checks below.
 
 ## Comments
 
@@ -41,60 +41,62 @@ Run WizTree as Administrator on the same whole C: drive. On NTFS, its
 high-speed mode reads the MFT directly, and administrator rights are needed
 for hard-link detection. The walker uses directory traversal, so compare
 end-to-end tool timings rather than treating this as the same algorithm
-measured twice. Run each tool three times sequentially and record all times
-plus the median. Note whether WizTree used MFT scanning or fell back to the
-Windows API method.
+measured twice. Run each tool multiple times sequentially for a stable timing
+comparison. Compare WizTree **Allocated** with walker allocated size for unique
+file objects. Treat WizTree **Size** as secondary: the walker deduplicates hard
+links in both totals, while WizTree explicitly documents deduplication of hard
+links for allocated totals. Do not compare WizTree's drive-level **Space Used**
+directly with the walker file totals because some NTFS metadata is not
+included in WizTree's file totals. See the [WizTree FAQ](https://diskanalyzer.com/faq).
 
-Compare WizTree **Allocated** with walker allocated size for unique file
-objects. Treat WizTree **Size** as secondary: the walker deduplicates hard
-links in both logical and allocated totals, while WizTree documents
-deduplication of hard links for allocated totals. Do not compare WizTree's
-drive-level **Space Used** directly with the walker file totals because some
-NTFS metadata is not included in WizTree's file totals. See the
-[WizTree FAQ](https://diskanalyzer.com/faq).
+### Elevated C: run and WizTree comparison
 
-### First C: run — WizTree comparison pending
-
-The repository owner reports that a manual C: walker run completed. The raw
-console output is intentionally not copied into this repository because it
-contains local path and filesystem-identifier details. The run reported
-directory-enumeration errors, so its totals are partial and should not be
-treated as a complete-drive baseline. The owner should retain the original
-output locally for reference and rerun from an elevated PowerShell window
-before comparing with elevated WizTree.
+The repository owner supplied one elevated walker run and one elevated WizTree
+4.19 x64 scan of the whole C: drive. The raw console output is deliberately
+not reproduced here: local paths, account details, volume/file identifiers,
+and security identifiers are excluded from this public issue.
 
 | Measurement | Walker check | WizTree |
-| --- | --- | --- |
-| Date / machine | Recorded locally | Pending |
-| Scope | C:\ (whole drive) | C:\ (whole drive) |
-| Elevation | Prior run: not confirmed elevated | Administrator |
-| MFT scan | Directory traversal | Pending |
-| Elapsed time (3 runs + median) | Pending elevated rerun | Pending |
-| File count | Prior run recorded locally; partial | Pending |
-| Folder count | Prior run recorded locally; partial | Pending |
-| Allocated size | Prior run recorded locally; partial | N/A / record WizTree figure if available |
-| Logical size | Prior run recorded locally; partial | N/A / record WizTree figure if available |
-| Enumeration / access errors | Present in prior run | Record if reported |
+| --- | ---: | ---: |
+| Version | dua-core 0.2.0 (7.1.0 source) | 4.19 x64 |
+| Elevation | Administrator | Administrator |
+| Scan method | Parallel directory traversal (12 workers) | MFT mode expected on NTFS; not separately confirmed in the supplied result |
+| Elapsed time | 5.560 s | 5.41 s |
+| File paths / files | 1,266,100 | 1,267,323 |
+| Folders | 251,411 | 256,533 |
+| Logical size | 471,894,352,688 bytes (439.49 GiB) | 458.0 displayed GB |
+| Allocated size | 472,437,109,768 bytes (439.99 GiB) | 445.6 displayed GB |
+| Metadata errors / missing metadata | 0 / 0 | Not reported |
+| Directory enumeration errors | 17 (access denied) | Not reported |
 
-**Compressed file sample:** Present in the local run output; paths and details
-are not copied here.
+The WizTree 4.19 values are interpreted using the historical Windows-style
+1024 divisor (displayed GB treated as GiB); verify the unit preference if
+these figures are ever reproduced using a newer WizTree version. On that
+basis, the walker was about 2.8% slower in this single run. Its file-path
+count was about 0.10% lower and folder count about 2.0% lower. Walker
+allocated size was about 1.26% below WizTree; logical size was about 4.04%
+below WizTree. These are comparison deltas, not proof that either tool is
+wrong: enumeration scope, hard-link semantics, reparse handling, protected
+directories, and allocation metadata may differ.
 
-**Sparse file sample:** Present in the local run output; paths and details are
-not copied here.
+WizTree also reported 451.7 displayed GB of drive-level "Space Used". This is
+not directly comparable with the walker's file allocation total because
+some NTFS metadata is not represented as ordinary file totals.
 
-**Hard-link evidence:** Present in the local run output; file IDs and sample
-paths are not copied here.
+### Metadata and filesystem observations
 
-**Junction / reparse-point evidence:** Counts and samples are in the local run
-output; sample paths are not copied here.
+- The elevated walker run found 84 compressed files and 25 sparse files. Samples included files whose reported allocated size was lower than their logical size; the sparse and compressed attribute paths are therefore exercised on this drive. No sample paths are copied here.
+- The walker identified 77,770 hard-link groups and 127,032 additional file-name aliases. The arithmetic is consistent: 1,266,100 file paths minus 1,139,068 unique file objects equals 127,032 aliases.
+- It skipped 4,838 symbolic-link/junction entries and reported 82 other reparse-point entries.
+- It found zero entries with the specific OFFLINE, RECALL_ON_OPEN, or RECALL_ON_DATA_ACCESS flags. This does **not** prove that no cloud placeholders exist. The supplied output includes reparse-point entries in cloud-sync areas, but only generic reparse-point information was collected; the underlying reparse tags were not recorded. Cloud-placeholder identification remains unverified.
+- There were 17 directory-enumeration access-denied errors even when elevated. The scan is consequently still partial. Do not weaken ACLs or security controls just to make the benchmark report zero errors.
+- The output label "Other reparse-point entries (directories not descended)" is too specific: the samples show that the counter can include non-directory reparse-point entries as well. The count is for reparse-point entries; directory entries are pruned from descent.
 
-**Cloud evidence:** Retain the local result. A zero count for the checked
-OFFLINE/RECALL attributes would not prove the absence of all provider-specific
-cloud placeholders.
+### Follow-up checks
 
-**Read-only confirmation:** The owner reports completing the metadata-only
-run. The tool does not open file contents or create/modify files.
+1. Repeat both tools three times, sequentially, and record each elapsed time plus the median. Confirm whether WizTree reports MFT scanning.
+2. Compare the allocated size of the same compressed and sparse sample files in WizTree's file view. This will help explain the 1.26% aggregate allocated-size difference.
+3. Inspect the Windows reparse tags of the cloud-sync-area entries without opening file contents or triggering hydration. Add explicit cloud-tag classification before marking the cloud-file requirement complete.
+4. Decide whether the remaining 17 protected-directory enumeration errors are acceptable for the intended application and ensure the UI/report will expose partial-scan status.
 
-**Adoption decision:** Pending an elevated, comparable WizTree run and review
-of the partial-scan errors, allocation figures, and filesystem-behavior
-evidence.
+**Adoption decision:** Promising, but not final. The first elevated timing is essentially at parity with WizTree, and file counts are close. Do not make the final dependency decision until the timing is repeated, the allocated-size discrepancy is understood, cloud-placeholder detection is verified, and the partial-scan behavior is accepted.
