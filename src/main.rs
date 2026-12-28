@@ -26,6 +26,9 @@ mod app {
         files_without_id: u64,
         logical_bytes: u128,
         allocated_bytes: u128,
+        directory_logical_bytes: u128,
+        directory_allocated_bytes: u128,
+        seen_directory_ids: HashSet<(u64, u64)>,
         seen_ids: HashMap<(u64, u64), PathBuf>,
         reported_link_groups: HashSet<(u64, u64)>,
         link_groups: u64,
@@ -90,6 +93,16 @@ mod app {
             };
 
             let attributes = metadata.file_attributes();
+
+            if entry.file_type.is_dir() {
+                let first_directory_name = metadata
+                    .hard_link_id()
+                    .is_none_or(|id| self.seen_directory_ids.insert(id));
+                if first_directory_name {
+                    self.directory_logical_bytes += u128::from(metadata.len());
+                    self.directory_allocated_bytes += u128::from(metadata.allocated_size());
+                }
+            }
 
             if is_cloud_marked(attributes) {
                 self.cloud_entries += 1;
@@ -192,6 +205,18 @@ mod app {
                 "Allocated size (unique file objects): {} bytes ({})",
                 self.allocated_bytes,
                 format_bytes(self.allocated_bytes)
+            );
+            println!(
+                "Directory metadata size: logical={} | allocated={}",
+                format_bytes(self.directory_logical_bytes),
+                format_bytes(self.directory_allocated_bytes)
+            );
+            let total_logical = self.logical_bytes + self.directory_logical_bytes;
+            let total_allocated = self.allocated_bytes + self.directory_allocated_bytes;
+            println!(
+                "Total including directory metadata: logical={} | allocated={}",
+                format_bytes(total_logical),
+                format_bytes(total_allocated)
             );
             println!(
                 "Hard-link groups: {}; additional names: {}",
