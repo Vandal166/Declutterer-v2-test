@@ -64,6 +64,10 @@ mod app {
                 // Includes the scan root and directories deliberately pruned from descent.
                 self.folders += 1;
             }
+            if entry.file_type.is_file() {
+                // Count paths even when their metadata lookup subsequently fails.
+                self.files += 1;
+            }
 
             let metadata = match entry.metadata.as_ref() {
                 Some(Ok(metadata)) => metadata,
@@ -102,7 +106,6 @@ mod app {
                 return;
             }
 
-            self.files += 1;
             if is_cloud_marked(attributes) {
                 self.cloud_file_paths += 1;
             }
@@ -224,7 +227,9 @@ mod app {
             return Err(usage());
         };
 
-        if root_arg == "--help" || root_arg == "-h" {
+        if root_arg == std::ffi::OsStr::new("--help")
+            || root_arg == std::ffi::OsStr::new("-h")
+        {
             println!("{}", usage());
             return Ok(());
         }
