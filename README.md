@@ -39,6 +39,12 @@ Do not compare WizTree's drive-level **Space Used** directly with the walker's
 file totals. WizTree notes that some NTFS metadata, such as directory indexes
 and file security information, is not included in its file totals.
 
+WizTree 4.19 also documents that per-file **Allocated** includes additional
+named data streams. NTFS maintains allocation size separately for each stream.
+The walker does not currently enumerate named streams individually, so confirm
+that both tools include the same ADS data before treating allocated totals as
+an exact comparison.
+
 Compare file/folder counts as approximate coverage indicators, not exact
 acceptance values. The walker prunes symbolic links, junctions, other reparse
 point directories, and cloud/recall-marked directories. Its counts also depend
