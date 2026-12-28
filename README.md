@@ -11,7 +11,7 @@ Install Rust 1.88 or newer and the Windows MSVC build tools. Open PowerShell
 **as Administrator**, change to the repository root, and run:
 
 ~~~powershell
-cargo run --release -- C:\\
+cargo run --release -- C:\
 ~~~
 
 Run WizTree as Administrator too, selecting the whole C: drive. On NTFS, its
@@ -55,7 +55,7 @@ To build a standalone executable:
 
 ~~~powershell
 cargo build --release
-.\target\release\walker-check.exe C:\\
+.\target\release\walker-check.exe C:\
 ~~~
 
 ## Read-only boundary
