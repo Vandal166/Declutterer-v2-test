@@ -1,10 +1,10 @@
 # 01: Walker check on a real disk
 
-**What to build:** A small read-only program walks a drive with the proposed walker (dua-core 7.1.0), so I can decide whether to adopt it before the app depends on it. An agent can write and test the program; a person runs it on C: and compares it with WizTree.
+**What to build:** A small read-only program walks a drive with the proposed dua-core 7.1.0 source (using the published \`dua-core = 0.2.0\` package, whose source is byte-for-byte identical and exposes the required \`unstable\` feature), so I can decide whether to adopt it before the app depends on it. An agent can write and test the program; a person runs it on C: and compares it with WizTree.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-human
+**Status:** awaiting-WizTree-comparison
 
 **Spec:** .scratch/declutterer-v2/spec.md. Where older docs differ, the spec applies.
 
@@ -20,7 +20,7 @@
 ### Implementation prepared
 
 Added a Windows-only walker-check console program at the repository root. It
-uses `dua-core = 0.2.0` with the `unstable` feature because the byte-for-byte
+uses \`dua-core = 0.2.0\` with the \`unstable\` feature because the byte-for-byte
 identical 7.1.0 source release does not declare that Cargo feature. This
 exposes the Windows file-attribute API used by the spike.
 
@@ -34,33 +34,57 @@ exposes the Windows file-attribute API used by the spike.
 Build and run from PowerShell on Windows (Rust 1.88+):
 
 ~~~powershell
-cargo run --release -- 'C:\'
+cargo run --release -- C:\\
 ~~~
 
-Compare that whole-drive run with WizTree on the same C: drive, under the same permissions. Do not redirect the output to a file on C:.
+Compare that whole-drive run with WizTree on the same C: drive, under the same
+permissions and elevation level. For NTFS, elevated WizTree normally uses direct
+MFT scanning and needs administrator rights to detect/deduplicate hard links;
+the walker uses directory traversal. Treat the elapsed-time result as a
+comparison of the tools' scan methods, not as the same algorithm measured twice.
+Compare WizTree's **Allocated** with walker allocated file-object size and
+WizTree's **Size** with walker logical file-object size. Do not compare WizTree's
+drive-level **Space Used** directly with file totals because NTFS metadata is
+not fully represented in those totals. Do not redirect walker output to a file
+on C:.
 
-### C: measurement and adoption decision — pending human run
+### First C: run — WizTree comparison pending
+
+The repository owner reports that a manual C: walker run completed. The raw
+console output is intentionally not copied into this repository because it
+contains local path and filesystem-identifier details. The run reported
+directory-enumeration errors, so its totals are partial and should not be
+treated as a complete-drive baseline. The owner should retain the original
+output locally for reference.
 
 | Measurement | Walker check | WizTree |
 | --- | --- | --- |
-| Date / machine | Pending | Pending |
-| Scope | C:\ (whole drive) | C:\ (whole drive) |
-| Elapsed time | Pending | Pending |
-| File count | Pending | Pending |
-| Folder count | Pending | Pending |
-| Allocated size | Pending | N/A / record WizTree figure if available |
-| Logical size | Pending | N/A / record WizTree figure if available |
+| Date / machine | Recorded locally | Pending |
+| Scope | C:\\ (whole drive) | C:\\ (whole drive) |
+| Elapsed time | Recorded locally | Pending |
+| File count | Recorded locally | Pending |
+| Folder count | Recorded locally | Pending |
+| Allocated size | Recorded locally | N/A / record WizTree figure if available |
+| Logical size | Recorded locally | N/A / record WizTree figure if available |
 
-**Compressed file sample:** Pending — record path and logical/allocated sizes, or note that none were found.
+**Compressed file sample:** Present in the local run output; paths and details
+are not copied here.
 
-**Sparse file sample:** Pending — record path and logical/allocated sizes, or note that none were found.
+**Sparse file sample:** Present in the local run output; paths and details are
+not copied here.
 
-**Hard-link evidence:** Pending — record the reported group/alias counts and sample paths.
+**Hard-link evidence:** Present in the local run output; file IDs and sample
+paths are not copied here.
 
-**Junction / reparse-point evidence:** Pending — record skipped/pruned counts and confirm a junction target was not traversed.
+**Junction / reparse-point evidence:** Counts and samples are in the local run
+output; sample paths are not copied here.
 
-**Cloud evidence:** Pending — record cloud/recall-marked counts. The program must not download or open file contents.
+**Cloud evidence:** Retain the local result. A zero count for the checked
+OFFLINE/RECALL attributes would not prove the absence of all provider-specific
+cloud placeholders.
 
-**Read-only confirmation:** Pending — human run not yet performed.
+**Read-only confirmation:** The owner reports completing the metadata-only
+run. The tool does not open file contents or create/modify files.
 
-**Adoption decision:** Pending C: and WizTree comparison. No recommendation to adopt or reject dua-core is made before those measurements are reviewed.
+**Adoption decision:** Pending a comparable WizTree run and review of the
+partial-scan errors, allocation figures, and filesystem-behavior evidence.
