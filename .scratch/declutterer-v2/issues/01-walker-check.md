@@ -83,6 +83,14 @@ WizTree also reported 451.7 displayed GB of drive-level "Space Used". This is
 not directly comparable with the walker's file allocation total because
 some NTFS metadata is not represented as ordinary file totals.
 
+One specific source of allocation-total mismatch deserves checking: WizTree
+4.19's release notes say its per-file Allocated Size includes additional named
+data streams attached to a file. NTFS gives each stream its own allocation
+size. The current walker reports one allocation figure per enumerated file
+entry and does not enumerate the file's named streams separately, so the two
+figures may not have identical ADS coverage. This is a plausible contributor
+to the 5.61 GiB gap, not a proven explanation.
+
 ### Metadata and filesystem observations
 
 - The elevated walker run found 84 compressed files and 25 sparse files. Samples included files whose reported allocated size was lower than their logical size; the sparse and compressed attribute paths are therefore exercised on this drive. No sample paths are copied here.
@@ -95,8 +103,9 @@ some NTFS metadata is not represented as ordinary file totals.
 ### Follow-up checks
 
 1. Repeat both tools three times, sequentially, and record each elapsed time plus the median. Confirm whether WizTree reports MFT scanning.
-2. Compare the allocated size of the same compressed and sparse sample files in WizTree's file view. This will help explain the 1.26% aggregate allocated-size difference.
-3. Inspect the Windows reparse tags of the cloud-sync-area entries without opening file contents or triggering hydration. Add explicit cloud-tag classification before marking the cloud-file requirement complete.
-4. Decide whether the remaining 17 protected-directory enumeration errors are acceptable for the intended application and ensure the UI/report will expose partial-scan status.
+2. Compare the allocated size of the same compressed and sparse sample files in WizTree's file view.
+3. Check NTFS alternate data streams (ADS): enumerate stream allocation sizes for a small representative set or export an ADS-aware aggregate. Determine whether the walker and WizTree include the same streams; this may explain part of the allocated-size difference.
+4. Inspect the Windows reparse tags of the cloud-sync-area entries without opening file contents or triggering hydration. Add explicit cloud-tag classification before marking the cloud-file requirement complete.
+5. Decide whether the remaining 17 protected-directory enumeration errors are acceptable for the intended application and ensure the UI/report will expose partial-scan status.
 
 **Adoption decision:** Promising, but not final. The first elevated timing is essentially at parity with WizTree, and file counts are close. Do not make the final dependency decision until the timing is repeated, the allocated-size discrepancy is understood, cloud-placeholder detection is verified, and the partial-scan behavior is accepted.
