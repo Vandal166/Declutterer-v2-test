@@ -11,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::walker::{SystemWalker, Walker, WalkerItem};
+use crate::{
+    build_output::{self, BuildOutputCandidate, ScannedFile},
+    walker::{SystemWalker, Walker, WalkerItem},
+};
 
 /// Shortest gap between two progress events.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
@@ -131,6 +134,7 @@ pub struct ScanResult {
     pub progress: ScanProgress,
     pub status: ScanStatus,
     pub skipped_paths: Vec<SkippedPath>,
+    pub build_outputs: Vec<BuildOutputCandidate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,11 +211,14 @@ fn walk(
     let mut skipped_paths = Vec::new();
     let mut last_progress = None;
     let mut seen_files = HashSet::new();
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
 
     send_progress(&progress, events, &mut last_progress);
     let cancelled = filesystem.walk(&root, &control.cancelled, &mut |entry| {
         match entry {
-            WalkerItem::Folder { is_root } => {
+            WalkerItem::Folder { path, is_root } => {
+                folders.push(path);
                 progress.visited += 1;
                 progress.processed += 1;
                 if !is_root {
@@ -219,10 +226,19 @@ fn walk(
                 }
             }
             WalkerItem::File {
+                path,
                 logical_size,
                 allocated_size,
                 file_id,
+                hard_link_count,
             } => {
+                files.push(ScannedFile {
+                    path,
+                    logical_size,
+                    allocated_size,
+                    file_id,
+                    hard_link_count,
+                });
                 progress.visited += 1;
                 progress.processed += 1;
                 progress.totals.files += 1;
@@ -258,11 +274,12 @@ fn walk(
         record_skip(
             &mut progress,
             &mut skipped_paths,
-            root,
+            root.clone(),
             SkipReason::Cancelled,
         );
     }
 
+    let build_outputs = build_output::find(&root, &folders, &files);
     let has_read_failure = skipped_paths
         .iter()
         .any(|skipped| skipped.reason.makes_scan_partial());
@@ -276,6 +293,7 @@ fn walk(
         progress,
         status,
         skipped_paths,
+        build_outputs,
     }
 }
 
@@ -323,11 +341,16 @@ mod tests {
             _cancelled: &AtomicBool,
             visit: &mut dyn FnMut(WalkerItem),
         ) -> bool {
-            visit(WalkerItem::Folder { is_root: true });
+            visit(WalkerItem::Folder {
+                path: PathBuf::from("fixture"),
+                is_root: true,
+            });
             visit(WalkerItem::File {
+                path: PathBuf::from("fixture/file"),
                 logical_size: 73,
                 allocated_size: None,
                 file_id: None,
+                hard_link_count: None,
             });
             false
         }

@@ -16,12 +16,15 @@ pub(crate) struct SystemWalker;
 
 pub(crate) enum WalkerItem {
     Folder {
+        path: PathBuf,
         is_root: bool,
     },
     File {
+        path: PathBuf,
         logical_size: u64,
         allocated_size: Option<u64>,
         file_id: Option<(u64, u64)>,
+        hard_link_count: Option<u64>,
     },
     Link {
         path: PathBuf,
@@ -76,11 +79,15 @@ impl Walker for SystemWalker {
                     let metadata = match entry.metadata {
                         Some(Ok(metadata)) => metadata,
                         Some(Err(error)) if entry.file_type.is_file() => {
-                            if let Some((logical_size, file_id)) = fallback_file_metadata(&path) {
+                            if let Some((logical_size, file_id, hard_link_count)) =
+                                fallback_file_metadata(&path)
+                            {
                                 visit(WalkerItem::File {
+                                    path,
                                     logical_size,
                                     allocated_size: None,
                                     file_id,
+                                    hard_link_count,
                                 });
                             } else {
                                 visit(WalkerItem::Error {
@@ -112,12 +119,15 @@ impl Walker for SystemWalker {
                     {
                         visit(WalkerItem::Link { path });
                     } else if entry.file_type.is_dir() {
-                        visit(WalkerItem::Folder { is_root });
+                        visit(WalkerItem::Folder { path, is_root });
                     } else if entry.file_type.is_file() {
+                        let hard_link_count = hard_link_count(&path);
                         visit(WalkerItem::File {
+                            path,
                             logical_size: metadata.len(),
                             allocated_size: Some(metadata.allocated_size()),
                             file_id: metadata.hard_link_id(),
+                            hard_link_count,
                         });
                     }
                 }
@@ -129,26 +139,67 @@ impl Walker for SystemWalker {
 }
 
 #[cfg(windows)]
-fn fallback_file_metadata(path: &Path) -> Option<(u64, Option<(u64, u64)>)> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::{
-        Foundation::CloseHandle,
-        Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-            OPEN_EXISTING,
-        },
+fn fallback_file_metadata(path: &Path) -> Option<(u64, Option<(u64, u64)>, Option<u64>)> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     };
-    use windows::core::PCWSTR;
 
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return None;
     }
 
+    let information = file_information(path)?;
+    if information.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0)
+        != 0
+    {
+        return None;
+    }
+    let file_index =
+        u64::from(information.nFileIndexHigh) << 32 | u64::from(information.nFileIndexLow);
+    let file_id =
+        (file_index != 0).then_some((u64::from(information.dwVolumeSerialNumber), file_index));
+    let logical_size =
+        u64::from(information.nFileSizeHigh) << 32 | u64::from(information.nFileSizeLow);
+    Some((
+        logical_size,
+        file_id,
+        Some(u64::from(information.nNumberOfLinks)),
+    ))
+}
+
+#[cfg(windows)]
+fn hard_link_count(path: &Path) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    let information = file_information(path)?;
+    if information.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0)
+        != 0
+    {
+        return None;
+    }
+    Some(u64::from(information.nNumberOfLinks))
+}
+
+#[cfg(windows)]
+fn file_information(
+    path: &Path,
+) -> Option<windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileInformationByHandle, OPEN_EXISTING,
+        },
+    };
+    use windows::core::PCWSTR;
+
     let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // Open the file entry itself, without following a reparse point, to get its stable identity.
+    // Open the file entry itself, without following a reparse point.
     let handle = unsafe {
         CreateFileW(
             PCWSTR(path_wide.as_ptr()),
@@ -162,21 +213,9 @@ fn fallback_file_metadata(path: &Path) -> Option<(u64, Option<(u64, u64)>)> {
     }
     .ok()?;
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    let read_identity = unsafe { GetFileInformationByHandle(handle, &mut information) };
+    let result = unsafe { GetFileInformationByHandle(handle, &mut information) };
     let _ = unsafe { CloseHandle(handle) };
-    read_identity.ok()?;
-    if information.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0)
-        != 0
-    {
-        return None;
-    }
-    let file_index =
-        u64::from(information.nFileIndexHigh) << 32 | u64::from(information.nFileIndexLow);
-    let file_id =
-        (file_index != 0).then_some((u64::from(information.dwVolumeSerialNumber), file_index));
-    let logical_size =
-        u64::from(information.nFileSizeHigh) << 32 | u64::from(information.nFileSizeLow);
-    Some((logical_size, file_id))
+    result.ok().map(|()| information)
 }
 
 #[cfg(not(windows))]
@@ -199,7 +238,10 @@ impl Walker for SystemWalker {
                     continue;
                 }
             };
-            visit(WalkerItem::Folder { is_root });
+            visit(WalkerItem::Folder {
+                path: folder.clone(),
+                is_root,
+            });
             for entry in entries {
                 if cancelled.load(Ordering::Acquire) {
                     return true;
@@ -228,9 +270,11 @@ impl Walker for SystemWalker {
                     pending_folders.push((path, false));
                 } else if metadata.is_file() {
                     visit(WalkerItem::File {
+                        path,
                         logical_size: metadata.len(),
                         allocated_size: allocated_size(&metadata),
                         file_id: file_id(&metadata),
+                        hard_link_count: hard_link_count(&metadata),
                     });
                 }
             }
@@ -256,7 +300,18 @@ fn file_id(metadata: &fs::Metadata) -> Option<(u64, u64)> {
     Some((metadata.dev(), metadata.ino()))
 }
 
+#[cfg(all(not(windows), unix))]
+fn hard_link_count(metadata: &fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.nlink())
+}
+
 #[cfg(all(not(windows), not(unix)))]
 fn file_id(_metadata: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(all(not(windows), not(unix)))]
+fn hard_link_count(_metadata: &fs::Metadata) -> Option<u64> {
     None
 }

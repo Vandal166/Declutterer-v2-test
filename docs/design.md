@@ -103,7 +103,7 @@ When cleanup removes a selected parent that contains a skipped symlink or juncti
 
 Start each scan with the current user's permissions. If inaccessible paths make the result partial, offer a user-initiated restart as administrator. The elevated restart performs a fresh scan rather than silently carrying forward the earlier result.
 
-Include hidden files and folders inside the selected scan roots. The selected scope controls where the scan looks; hidden status alone does not exclude an entry.
+Include hidden files and folders inside the selected scan roots. The selected scope controls where the scan traverses; hidden status alone does not exclude an entry. When the scan root itself is a build-output folder, inspect only the immediate parent directory entries to identify an adjacent matching project file. Do not traverse or count files outside the selected root.
 
 Recognized Windows/system and installed-application roots still contribute to disk-usage context when covered by a selected parent root. Suppress cleanup candidates beneath them unless the user selects that exact protected folder directly as a scan root. `C:\Windows\Installer` and `C:\ProgramData\Package Cache` stay locked even then.
 

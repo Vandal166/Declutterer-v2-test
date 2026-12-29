@@ -2,11 +2,13 @@
 
 use std::path::Path;
 
+mod build_output;
 mod environment;
 mod root;
 mod scan;
 mod walker;
 
+pub use build_output::{BuildOutputCandidate, BuildOutputClass, BuildOutputEvidence};
 pub use environment::{DriveInfo, DriveSpace, Environment, SystemEnvironment, VolumeKind};
 pub use root::{FolderListing, Refusal, ScanPlan};
 pub use scan::{
