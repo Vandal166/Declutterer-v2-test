@@ -1,11 +1,13 @@
 //! UI-independent core of the disk cleanup tool.
 
+use std::path::Path;
+
 mod environment;
 mod root;
 mod scan;
 
-pub use environment::{Environment, SystemEnvironment, VolumeKind};
-pub use root::{Refusal, ScanPlan};
+pub use environment::{DriveInfo, DriveSpace, Environment, SystemEnvironment, VolumeKind};
+pub use root::{FolderListing, Refusal, ScanPlan};
 pub use scan::{
     ScanControl, ScanEvent, ScanHandle, ScanPhase, ScanProgress, ScanResult, ScanStatus,
     SkipReason, SkippedPath, Totals,
@@ -20,8 +22,41 @@ impl<E: Environment> Session<E> {
         Self { environment }
     }
 
+    /// Fixed and removable drives with their current capacity information.
+    pub fn drives(&self) -> Vec<DriveInfo> {
+        let mut drives: Vec<_> = self
+            .environment
+            .drive_roots()
+            .into_iter()
+            .filter_map(|root| {
+                let kind = self.environment.volume_kind(&root);
+                matches!(kind, VolumeKind::Fixed | VolumeKind::Removable).then(|| DriveInfo {
+                    space: self.environment.drive_space(&root),
+                    root,
+                    kind,
+                })
+            })
+            .collect();
+        drives.sort_by(|left, right| left.root.cmp(&right.root));
+        drives
+    }
+
     pub fn prepare(&self, typed: &str) -> Result<ScanPlan, Refusal> {
         root::check(typed, &self.environment)
+    }
+
+    /// Checks an exact filesystem path selected by the in-app browser.
+    pub fn prepare_path(&self, path: &Path) -> Result<ScanPlan, Refusal> {
+        root::check_path(path, &self.environment)
+    }
+
+    pub fn browse(&self, typed: &str) -> Result<FolderListing, Refusal> {
+        root::browse(typed, &self.environment)
+    }
+
+    /// Lists child folders for an exact path selected by the in-app browser.
+    pub fn browse_path(&self, path: &Path) -> Result<FolderListing, Refusal> {
+        root::browse_path(path, &self.environment)
     }
 
     pub fn start(&self, plan: &ScanPlan) -> ScanHandle {

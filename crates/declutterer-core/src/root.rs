@@ -25,6 +25,23 @@ impl ScanPlan {
     }
 }
 
+/// One level of folders available at a checked local path.
+#[derive(Debug)]
+pub struct FolderListing {
+    /// The current folder in a user-facing path form.
+    pub folder: PathBuf,
+    /// Child folders only. Files and links are not navigation targets.
+    pub folders: Vec<PathBuf>,
+    plan: ScanPlan,
+}
+
+impl FolderListing {
+    /// Exact path used for navigation, including Windows verbatim prefixes.
+    pub fn path(&self) -> &Path {
+        &self.plan.root
+    }
+}
+
 /// Why a typed path cannot be scanned.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -63,23 +80,24 @@ pub(crate) fn check(typed: &str, environment: &impl Environment) -> Result<ScanP
     if typed.is_empty() {
         return Err(Refusal::Empty);
     }
+    check_path(Path::new(typed), environment)
+}
+
+pub(crate) fn check_path(path: &Path, environment: &impl Environment) -> Result<ScanPlan, Refusal> {
     // Decided from the text alone: opening `\\server\share` would contact the server.
-    if starts_with_two_separators(without_verbatim_prefix(typed).unwrap_or(typed)) {
+    let display = path.to_string_lossy();
+    if starts_with_two_separators(without_verbatim_prefix(&display).unwrap_or(&display)) {
         return Err(Refusal::Network);
     }
-    if !Path::new(typed).is_absolute() {
+    if !path.is_absolute() {
         return Err(Refusal::NotAFullPath);
     }
     // Ask before opening, so that a mapped drive is never touched.
-    if environment.volume_kind(Path::new(typed)) == VolumeKind::Network {
+    if environment.volume_kind(path) == VolumeKind::Network {
         return Err(Refusal::Network);
     }
 
-    let cannot_open = |error: io::Error| match error.kind() {
-        io::ErrorKind::NotFound => Refusal::NotFound,
-        _ => Refusal::CannotOpen(error.to_string()),
-    };
-    let root = fs::canonicalize(typed).map_err(cannot_open)?;
+    let root = fs::canonicalize(path).map_err(refusal_from_io)?;
     // A link, junction or substituted drive may lead somewhere else, so ask again.
     match environment.volume_kind(&root) {
         VolumeKind::Fixed | VolumeKind::Removable => {}
@@ -90,9 +108,50 @@ pub(crate) fn check(typed: &str, environment: &impl Environment) -> Result<ScanP
         return Err(Refusal::NotAFolder);
     }
     // An unreadable folder would otherwise scan as an empty one.
-    fs::read_dir(&root).map_err(cannot_open)?;
+    fs::read_dir(&root).map_err(refusal_from_io)?;
 
     Ok(ScanPlan { root })
+}
+
+pub(crate) fn browse(
+    typed: &str,
+    environment: &impl Environment,
+) -> Result<FolderListing, Refusal> {
+    let plan = check(typed, environment)?;
+    list_folders(plan)
+}
+
+pub(crate) fn browse_path(
+    path: &Path,
+    environment: &impl Environment,
+) -> Result<FolderListing, Refusal> {
+    let plan = check_path(path, environment)?;
+    list_folders(plan)
+}
+
+fn list_folders(plan: ScanPlan) -> Result<FolderListing, Refusal> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(&plan.root).map_err(refusal_from_io)? {
+        let entry = entry.map_err(refusal_from_io)?;
+        let file_type = entry.file_type().map_err(refusal_from_io)?;
+        if file_type.is_dir() && !file_type.is_symlink() {
+            folders.push(entry.path());
+        }
+    }
+    folders.sort();
+
+    Ok(FolderListing {
+        folder: plan.folder().to_path_buf(),
+        folders,
+        plan,
+    })
+}
+
+fn refusal_from_io(error: io::Error) -> Refusal {
+    match error.kind() {
+        io::ErrorKind::NotFound => Refusal::NotFound,
+        _ => Refusal::CannotOpen(error.to_string()),
+    }
 }
 
 /// Explorer's "Copy as path" wraps the path in quotes.

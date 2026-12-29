@@ -1,11 +1,15 @@
 //! Behaviour seen through the session interface, on fixture trees in temporary
 //! folders that each test creates. Nothing outside them is read or changed.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use declutterer_core::{
-    Environment, Refusal, ScanControl, ScanEvent, ScanStatus, Session, SystemEnvironment, Totals,
-    VolumeKind,
+    DriveSpace, Environment, Refusal, ScanControl, ScanEvent, ScanStatus, Session,
+    SystemEnvironment, Totals, VolumeKind,
 };
 use tempfile::TempDir;
 
@@ -24,6 +28,39 @@ impl Environment for FakeEnvironment {
             VolumeKind::Other
         } else {
             VolumeKind::Fixed
+        }
+    }
+}
+
+struct DrivesEnvironment {
+    roots: Vec<PathBuf>,
+}
+
+impl Environment for DrivesEnvironment {
+    fn volume_kind(&self, path: &Path) -> VolumeKind {
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("removable-drive") => VolumeKind::Removable,
+            Some("mapped-drive") => VolumeKind::Network,
+            Some("optical-drive") => VolumeKind::Other,
+            _ => VolumeKind::Fixed,
+        }
+    }
+
+    fn drive_roots(&self) -> Vec<PathBuf> {
+        self.roots.clone()
+    }
+
+    fn drive_space(&self, root: &Path) -> Option<DriveSpace> {
+        match root.file_name().and_then(|name| name.to_str()) {
+            Some("fixed-drive") => Some(DriveSpace {
+                capacity_bytes: 10_000,
+                free_bytes: 4_000,
+            }),
+            Some("removable-drive") => Some(DriveSpace {
+                capacity_bytes: 2_000,
+                free_bytes: 900,
+            }),
+            _ => None,
         }
     }
 }
@@ -291,4 +328,66 @@ fn the_real_machine_accepts_a_local_folder() {
     // On Windows this is the `\\?\C:\...` form, which is local, not a network path.
     let resolved = fs::canonicalize(fixture.path()).unwrap();
     assert!(session.prepare(resolved.to_str().unwrap()).is_ok());
+}
+
+#[test]
+fn browsing_a_fixture_folder_lists_only_its_child_folders() {
+    let fixture = TempDir::new().unwrap();
+    fs::create_dir(fixture.path().join("alpha")).unwrap();
+    fs::create_dir(fixture.path().join("beta")).unwrap();
+    write_file(&fixture.path().join("file.txt"), 1);
+    let session = Session::new(FakeEnvironment);
+
+    let listing = session.browse_path(fixture.path()).unwrap();
+
+    let names: Vec<_> = listing
+        .folders
+        .iter()
+        .map(|folder| folder.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["alpha", "beta"]);
+}
+
+#[test]
+fn browsing_a_network_path_is_refused() {
+    let session = Session::new(FakeEnvironment);
+
+    let refusal = session.browse(r"\\server\share").unwrap_err();
+
+    assert_eq!(refusal, Refusal::Network);
+}
+
+#[test]
+fn drive_overview_lists_fixed_and_removable_capacity_and_free_space_only() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    let fixed = root.join("fixed-drive");
+    let removable = root.join("removable-drive");
+    let mapped = root.join("mapped-drive");
+    let optical = root.join("optical-drive");
+    let session = Session::new(DrivesEnvironment {
+        roots: vec![optical, mapped, removable.clone(), fixed.clone()],
+    });
+
+    let drives = session.drives();
+
+    assert_eq!(drives.len(), 2);
+    assert_eq!(drives[0].root, fixed);
+    assert_eq!(drives[0].kind, VolumeKind::Fixed);
+    assert_eq!(
+        drives[0].space,
+        Some(DriveSpace {
+            capacity_bytes: 10_000,
+            free_bytes: 4_000,
+        })
+    );
+    assert_eq!(drives[1].root, removable);
+    assert_eq!(drives[1].kind, VolumeKind::Removable);
+    assert_eq!(
+        drives[1].space,
+        Some(DriveSpace {
+            capacity_bytes: 2_000,
+            free_bytes: 900,
+        })
+    );
 }
