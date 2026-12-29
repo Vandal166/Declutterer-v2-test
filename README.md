@@ -1,4 +1,28 @@
-# Declutterer v2 — walker check
+# Declutterer v2
+
+A disk cleanup tool for Windows, in early development. So far it scans a local
+folder that you type or paste, and shows the file count, folder count and total
+(logical) size while it goes. It does not change, move or delete anything, saves
+nothing between runs and sends nothing off the device.
+
+## Run and test
+
+Install Rust 1.88 or newer and the Windows MSVC build tools, then from the
+repository root:
+
+~~~powershell
+cargo run --release -p declutterer
+cargo test
+~~~
+
+Tests build their fixtures in temporary folders and touch nothing else.
+
+- `crates/declutterer-core`: the UI-independent core. The window and the tests
+  use the same session interface.
+- `crates/declutterer`: the `egui` window.
+- `spikes/walker-check`: the walker benchmark below.
+
+# Walker check
 
 This is a small, Windows-only, read-only benchmark for evaluating the dua-core
 7.1.0 walker source. The byte-for-byte identical `dua-core` 0.2.0 registry
@@ -11,7 +35,7 @@ Install Rust 1.88 or newer and the Windows MSVC build tools. Open PowerShell
 **as Administrator**, change to the repository root, and run:
 
 ~~~powershell
-cargo run --release -- C:\
+cargo run --release -p walker-check -- C:\
 ~~~
 
 Run WizTree as Administrator too, selecting the whole C: drive. On NTFS, its
@@ -64,7 +88,7 @@ attributes but does not yet classify provider/cloud reparse tags.
 To build a standalone executable:
 
 ~~~powershell
-cargo build --release
+cargo build --release -p walker-check
 .\target\release\walker-check.exe C:\
 ~~~
 

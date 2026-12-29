@@ -1,0 +1,12 @@
+[package]
+name = "declutterer"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Declutterer v2 desktop app"
+
+[dependencies]
+declutterer-core = { path = "../declutterer-core" }
+# The default features do not include "persistence", so nothing is saved between runs.
+eframe = "0.33.3"

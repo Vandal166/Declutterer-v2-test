@@ -1,10 +1,8 @@
-[package]
-name = "walker-check"
-version = "0.1.0"
+[workspace]
+resolver = "3"
+members = ["crates/declutterer", "crates/declutterer-core", "spikes/walker-check"]
+
+[workspace.package]
 edition = "2024"
 rust-version = "1.88"
 publish = false
-description = "Read-only dua-core filesystem walker spike for Declutterer v2"
-
-[dependencies]
-dua-core = { version = "=0.2.0", features = ["unstable"] }

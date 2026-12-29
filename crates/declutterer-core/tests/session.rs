@@ -1,0 +1,272 @@
+//! Behaviour seen through the session interface, on fixture trees in temporary
+//! folders that each test creates. Nothing outside them is read or changed.
+
+use std::{fs, path::Path, process::Command};
+
+use declutterer_core::{
+    Environment, Refusal, ScanEvent, Session, SystemEnvironment, Totals, VolumeKind,
+};
+use tempfile::TempDir;
+
+/// A machine where folders named `mapped-drive`, `usb-drive` and `cd-drive`
+/// stand for those kinds of volume, and everything else is on a fixed drive.
+struct FakeEnvironment;
+
+impl Environment for FakeEnvironment {
+    fn volume_kind(&self, path: &Path) -> VolumeKind {
+        let inside = |name| path.iter().any(|part| part == name);
+        if inside("mapped-drive") {
+            VolumeKind::Network
+        } else if inside("usb-drive") {
+            VolumeKind::Removable
+        } else if inside("cd-drive") {
+            VolumeKind::Other
+        } else {
+            VolumeKind::Fixed
+        }
+    }
+}
+
+fn write_file(path: &Path, size: usize) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, vec![0; size]).unwrap();
+}
+
+/// Sets the Windows hidden attribute. Elsewhere the leading dot in the name hides it.
+fn hide(path: &Path) {
+    if cfg!(windows) {
+        let status = Command::new("attrib").arg("+H").arg(path).status().unwrap();
+        assert!(status.success());
+    }
+}
+
+/// Links a folder: a junction on Windows (no special rights needed), else a symlink.
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    {
+        // `mklink` reads a `/` inside a path as the start of a switch.
+        let backslashed = |path: &Path| path.components().collect::<std::path::PathBuf>();
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(backslashed(link))
+            .arg(backslashed(target))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// Prepares and starts a scan of `folder`, and waits for every event.
+fn scan(folder: &Path) -> Vec<ScanEvent> {
+    let session = Session::new(FakeEnvironment);
+    let plan = session.prepare(folder.to_str().unwrap()).unwrap();
+    session.start(&plan).iter().collect()
+}
+
+fn final_totals(events: &[ScanEvent]) -> Totals {
+    match events.last() {
+        Some(ScanEvent::Finished(totals)) => *totals,
+        other => panic!("the last event should be Finished, not {other:?}"),
+    }
+}
+
+#[test]
+fn a_scan_counts_files_folders_and_total_size() {
+    let fixture = TempDir::new().unwrap();
+    write_file(&fixture.path().join("a.bin"), 5);
+    write_file(&fixture.path().join("sub/b.bin"), 7);
+    write_file(&fixture.path().join("sub/deeper/c.bin"), 11);
+    fs::create_dir(fixture.path().join("empty")).unwrap();
+
+    let totals = final_totals(&scan(fixture.path()));
+
+    assert_eq!(
+        totals,
+        Totals {
+            files: 3,
+            folders: 3,
+            bytes: 23
+        }
+    );
+}
+
+#[test]
+fn totals_are_reported_while_the_scan_is_still_running() {
+    let fixture = TempDir::new().unwrap();
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        write_file(&fixture.path().join(name), 10);
+    }
+
+    let events = scan(fixture.path());
+
+    assert!(
+        matches!(events.first(), Some(ScanEvent::Progress(first)) if first.files < 3),
+        "a partial count should arrive first: {events:?}"
+    );
+    let counts: Vec<u64> = events
+        .iter()
+        .map(|event| match event {
+            ScanEvent::Progress(totals) | ScanEvent::Finished(totals) => totals.files,
+        })
+        .collect();
+    assert!(counts.is_sorted(), "counts should only grow: {counts:?}");
+    assert_eq!(counts.last(), Some(&3));
+}
+
+#[test]
+fn hidden_files_and_folders_are_counted() {
+    let fixture = TempDir::new().unwrap();
+    write_file(&fixture.path().join(".hidden.bin"), 3);
+    write_file(&fixture.path().join(".hidden-folder/inside.bin"), 4);
+    hide(&fixture.path().join(".hidden.bin"));
+    hide(&fixture.path().join(".hidden-folder"));
+
+    let totals = final_totals(&scan(fixture.path()));
+
+    assert_eq!(
+        totals,
+        Totals {
+            files: 2,
+            folders: 1,
+            bytes: 7
+        }
+    );
+}
+
+#[test]
+fn links_inside_the_folder_are_not_followed() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path().join("root");
+    let outside = fixture.path().join("outside");
+    write_file(&root.join("kept.bin"), 2);
+    write_file(&outside.join("big.bin"), 1000);
+    link_folder(&outside, &root.join("folder-link"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("big.bin"), root.join("file-link")).unwrap();
+
+    let totals = final_totals(&scan(&root));
+
+    assert_eq!(
+        totals,
+        Totals {
+            files: 1,
+            folders: 0,
+            bytes: 2
+        }
+    );
+}
+
+#[test]
+fn network_and_device_paths_are_refused() {
+    let session = Session::new(FakeEnvironment);
+    for typed in [
+        r"\\server\share",
+        r"\\server\share\folder",
+        "//server/share",
+        r"\\?\UNC\server\share",
+        r"\\.\PhysicalDrive0",
+    ] {
+        assert_eq!(
+            session.prepare(typed).unwrap_err(),
+            Refusal::Network,
+            "{typed}"
+        );
+    }
+}
+
+#[test]
+fn a_mapped_drive_is_refused_without_being_opened() {
+    let fixture = TempDir::new().unwrap();
+    // Deliberately not created: any other refusal would mean it had been opened.
+    let mapped = fixture.path().join("mapped-drive");
+    let session = Session::new(FakeEnvironment);
+
+    let refusal = session.prepare(mapped.to_str().unwrap()).unwrap_err();
+
+    assert_eq!(refusal, Refusal::Network);
+}
+
+#[test]
+fn a_link_that_leads_to_a_mapped_drive_is_refused() {
+    let fixture = TempDir::new().unwrap();
+    let target = fixture.path().join("mapped-drive/folder");
+    fs::create_dir_all(&target).unwrap();
+    let shortcut = fixture.path().join("shortcut");
+    link_folder(&target, &shortcut);
+    let session = Session::new(FakeEnvironment);
+
+    let refusal = session.prepare(shortcut.to_str().unwrap()).unwrap_err();
+
+    assert_eq!(refusal, Refusal::Network);
+}
+
+#[test]
+fn only_fixed_and_removable_drives_can_be_scanned() {
+    let fixture = TempDir::new().unwrap();
+    let usb = fixture.path().join("usb-drive");
+    let disc = fixture.path().join("cd-drive");
+    fs::create_dir(&usb).unwrap();
+    fs::create_dir(&disc).unwrap();
+    let session = Session::new(FakeEnvironment);
+
+    assert!(session.prepare(usb.to_str().unwrap()).is_ok());
+    let refusal = session.prepare(disc.to_str().unwrap()).unwrap_err();
+    assert_eq!(refusal, Refusal::NotFixedOrRemovable);
+}
+
+#[test]
+fn only_an_existing_folder_given_as_a_full_path_is_accepted() {
+    let fixture = TempDir::new().unwrap();
+    let file = fixture.path().join("file.txt");
+    write_file(&file, 1);
+    let missing = fixture.path().join("missing");
+    let session = Session::new(FakeEnvironment);
+    let refusal = |typed: &str| session.prepare(typed).unwrap_err();
+
+    assert_eq!(refusal("   "), Refusal::Empty);
+    // Would otherwise be looked up beside wherever the app happens to run.
+    assert_eq!(refusal("src"), Refusal::NotAFullPath);
+    assert_eq!(refusal(missing.to_str().unwrap()), Refusal::NotFound);
+    assert_eq!(refusal(file.to_str().unwrap()), Refusal::NotAFolder);
+}
+
+#[test]
+fn a_path_pasted_in_quotes_is_accepted() {
+    let fixture = TempDir::new().unwrap();
+    let pasted = format!("  \"{}\" ", fixture.path().display());
+    let session = Session::new(FakeEnvironment);
+
+    let plan = session.prepare(&pasted).unwrap();
+
+    let shown = plan.folder();
+    assert!(!shown.to_string_lossy().starts_with(r"\\?\"), "{shown:?}");
+    assert_eq!(
+        fs::canonicalize(shown).unwrap(),
+        fs::canonicalize(fixture.path()).unwrap()
+    );
+}
+
+#[test]
+fn nothing_is_scanned_until_the_scan_is_started() {
+    let fixture = TempDir::new().unwrap();
+    let session = Session::new(FakeEnvironment);
+    let plan = session.prepare(fixture.path().to_str().unwrap()).unwrap();
+
+    write_file(&fixture.path().join("added-after-preparing.bin"), 4);
+    let events: Vec<ScanEvent> = session.start(&plan).iter().collect();
+
+    assert_eq!(final_totals(&events).files, 1);
+}
+
+#[test]
+fn the_real_machine_accepts_a_local_folder() {
+    let fixture = TempDir::new().unwrap();
+    let session = Session::new(SystemEnvironment);
+
+    assert!(session.prepare(fixture.path().to_str().unwrap()).is_ok());
+    // On Windows this is the `\\?\C:\...` form, which is local, not a network path.
+    let resolved = fs::canonicalize(fixture.path()).unwrap();
+    assert!(session.prepare(resolved.to_str().unwrap()).is_ok());
+}
