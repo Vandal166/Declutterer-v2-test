@@ -8,8 +8,8 @@ use std::{
 };
 
 use declutterer_core::{
-    BuildOutputClass, BuildOutputEvidence, DriveSpace, Environment, Refusal, ScanControl,
-    ScanEvent, ScanStatus, Session, SystemEnvironment, Totals, VolumeKind,
+    BuildOutputClass, BuildOutputEvidence, DriveSpace, Environment, ProtectedLocations, Refusal,
+    ScanControl, ScanEvent, ScanStatus, Session, SystemEnvironment, Totals, VolumeKind,
 };
 use tempfile::TempDir;
 
@@ -34,6 +34,21 @@ impl Environment for FakeEnvironment {
 
 struct DrivesEnvironment {
     roots: Vec<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+struct ProtectedEnvironment {
+    locations: ProtectedLocations,
+}
+
+impl Environment for ProtectedEnvironment {
+    fn volume_kind(&self, path: &Path) -> VolumeKind {
+        FakeEnvironment.volume_kind(path)
+    }
+
+    fn protected_locations(&self) -> ProtectedLocations {
+        self.locations.clone()
+    }
 }
 
 impl Environment for DrivesEnvironment {
@@ -98,7 +113,11 @@ fn link_folder(target: &Path, link: &Path) {
 
 /// Prepares and starts a scan of `folder`, and waits for every event.
 fn scan(folder: &Path) -> Vec<ScanEvent> {
-    let session = Session::new(FakeEnvironment);
+    scan_with_environment(folder, FakeEnvironment)
+}
+
+fn scan_with_environment(folder: &Path, environment: impl Environment) -> Vec<ScanEvent> {
+    let session = Session::new(environment);
     let plan = session.prepare(folder.to_str().unwrap()).unwrap();
     session.start(&plan).iter().collect()
 }
@@ -629,6 +648,50 @@ fn a_scan_root_named_as_build_output_is_reported() {
 }
 
 #[test]
+fn protected_build_outputs_are_suppressed_except_for_an_exact_root_opt_in() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    let installed_root = root.join("installed-apps");
+    let installed_project = installed_root.join("Editor");
+    write_file(&installed_project.join("package.json"), 1);
+    write_file(&installed_project.join("node_modules/content.bin"), 8_192);
+
+    let locked_root = root.join("system").join("Installer");
+    let locked_project = locked_root.join("Setup");
+    write_file(&locked_project.join("Cargo.toml"), 1);
+    write_file(&locked_project.join("target/content.bin"), 12_288);
+
+    let environment = ProtectedEnvironment {
+        locations: ProtectedLocations {
+            roots: vec![fs::canonicalize(&installed_root).unwrap()],
+            locked_roots: vec![fs::canonicalize(&locked_root).unwrap()],
+        },
+    };
+
+    let broad_events = scan_with_environment(root, environment.clone());
+    let broad_scan = final_result(&broad_events);
+    assert!(
+        broad_scan.build_outputs.is_empty(),
+        "protected and locked build outputs should not surface in a broad scan"
+    );
+
+    let opted_in_events = scan_with_environment(&installed_root, environment.clone());
+    let opted_in_scan = final_result(&opted_in_events);
+    assert_eq!(opted_in_scan.build_outputs.len(), 1);
+    assert_eq!(
+        opted_in_scan.build_outputs[0].class,
+        BuildOutputClass::NodeModules
+    );
+
+    let locked_events = scan_with_environment(&locked_root, environment);
+    let locked_scan = final_result(&locked_events);
+    assert!(
+        locked_scan.build_outputs.is_empty(),
+        "locked roots stay suppressed when selected directly"
+    );
+}
+
+#[test]
 fn build_output_recovery_estimate_excludes_a_hard_link_with_an_outside_alias() {
     let fixture = TempDir::new().unwrap();
     let root = fixture.path().join("project");
@@ -645,4 +708,24 @@ fn build_output_recovery_estimate_excludes_a_hard_link_with_an_outside_alias() {
         .unwrap();
 
     assert_eq!(candidate.estimated_recoverable_bytes, 0);
+}
+
+#[test]
+fn build_output_recovery_estimate_counts_in_candidate_hard_link_names_once() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path().join("project");
+    write_file(&root.join("package.json"), 1);
+    let candidate_file = root.join("node_modules/shared.bin");
+    write_file(&candidate_file, 16_384);
+    fs::hard_link(&candidate_file, root.join("node_modules/alias.bin")).unwrap();
+
+    let events = scan(&root);
+    let candidate = final_result(&events)
+        .build_outputs
+        .iter()
+        .find(|candidate| candidate.class == BuildOutputClass::NodeModules)
+        .unwrap();
+
+    assert_eq!(candidate.logical_bytes, 16_384);
+    assert!(candidate.estimated_recoverable_bytes > 0);
 }

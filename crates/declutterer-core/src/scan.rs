@@ -12,7 +12,8 @@ use std::{
 };
 
 use crate::{
-    build_output::{self, BuildOutputCandidate, ScannedFile},
+    build_output::{BuildOutputCandidate, BuildOutputDiscovery},
+    environment::ProtectedLocations,
     walker::{SystemWalker, Walker, WalkerItem},
 };
 
@@ -188,11 +189,21 @@ impl Drop for ScanHandle {
     }
 }
 
-pub(crate) fn start(root: PathBuf, control: ScanControl) -> ScanHandle {
+pub(crate) fn start(
+    root: PathBuf,
+    control: ScanControl,
+    protected_locations: ProtectedLocations,
+) -> ScanHandle {
     let (events, receiver) = mpsc::channel();
     let worker_control = control.clone();
     thread::spawn(move || {
-        let result = walk(root, &worker_control, &SystemWalker, &events);
+        let result = walk(
+            root,
+            &worker_control,
+            &SystemWalker,
+            &events,
+            protected_locations,
+        );
         let _ = events.send(ScanEvent::Finished(result));
     });
     ScanHandle {
@@ -206,19 +217,19 @@ fn walk(
     control: &ScanControl,
     filesystem: &impl Walker,
     events: &Sender<ScanEvent>,
+    protected_locations: ProtectedLocations,
 ) -> ScanResult {
     let mut progress = ScanProgress::default();
     let mut skipped_paths = Vec::new();
     let mut last_progress = None;
     let mut seen_files = HashSet::new();
-    let mut folders = Vec::new();
-    let mut files = Vec::new();
+    let mut build_outputs = BuildOutputDiscovery::new(&root, protected_locations);
 
     send_progress(&progress, events, &mut last_progress);
     let cancelled = filesystem.walk(&root, &control.cancelled, &mut |entry| {
         match entry {
             WalkerItem::Folder { path, is_root } => {
-                folders.push(path);
+                build_outputs.visit_folder(path);
                 progress.visited += 1;
                 progress.processed += 1;
                 if !is_root {
@@ -232,13 +243,13 @@ fn walk(
                 file_id,
                 hard_link_count,
             } => {
-                files.push(ScannedFile {
+                build_outputs.visit_file(
                     path,
                     logical_size,
                     allocated_size,
                     file_id,
                     hard_link_count,
-                });
+                );
                 progress.visited += 1;
                 progress.processed += 1;
                 progress.totals.files += 1;
@@ -279,7 +290,7 @@ fn walk(
         );
     }
 
-    let build_outputs = build_output::find(&root, &folders, &files);
+    let build_outputs = build_outputs.finish();
     let has_read_failure = skipped_paths
         .iter()
         .any(|skipped| skipped.reason.makes_scan_partial());
@@ -364,6 +375,7 @@ mod tests {
             &ScanControl::new(),
             &MissingAllocationWalker,
             &sender,
+            ProtectedLocations::default(),
         );
         assert_eq!(result.progress.totals.bytes, 73);
         assert_eq!(result.progress.totals.logical_bytes, 73);

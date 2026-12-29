@@ -1,5 +1,14 @@
 use std::path::{Path, PathBuf};
 
+/// Locations whose contents are protected from cleanup discovery.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtectedLocations {
+    /// Roots that may be opted into by selecting that exact folder as the scan root.
+    pub roots: Vec<PathBuf>,
+    /// Roots that stay protected even when selected as the scan root.
+    pub locked_roots: Vec<PathBuf>,
+}
+
 /// Capacity and total free space reported by the operating system for a drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriveSpace {
@@ -20,6 +29,11 @@ pub struct DriveInfo {
 pub trait Environment {
     /// The kind of volume an absolute path is on. Must not touch the network.
     fn volume_kind(&self, path: &Path) -> VolumeKind;
+
+    /// Protected application and system roots recognized on this machine.
+    fn protected_locations(&self) -> ProtectedLocations {
+        ProtectedLocations::default()
+    }
 
     /// Logical roots present on this machine. `Session` filters out network
     /// and other non-local volume kinds before showing them to the user.
@@ -110,6 +124,68 @@ impl Environment for SystemEnvironment {
             capacity_bytes: capacity,
             free_bytes: free,
         })
+    }
+
+    fn protected_locations(&self) -> ProtectedLocations {
+        system_protected_locations()
+    }
+}
+
+#[cfg(windows)]
+fn system_protected_locations() -> ProtectedLocations {
+    fn environment_path(name: &str) -> Option<PathBuf> {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn canonical_or_original(path: PathBuf) -> PathBuf {
+        std::fs::canonicalize(&path).unwrap_or(path)
+    }
+
+    fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+        let path = canonical_or_original(path);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+
+    let windows_root = environment_path("WINDIR").or_else(|| environment_path("SYSTEMROOT"));
+    let mut roots = Vec::new();
+    for variable in [
+        "WINDIR",
+        "SYSTEMROOT",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+    ] {
+        if let Some(path) = environment_path(variable) {
+            push_unique(&mut roots, path);
+        }
+    }
+    if let Some(path) = environment_path("LOCALAPPDATA") {
+        push_unique(&mut roots, path.join("Programs"));
+    }
+    if let Some(path) = environment_path("USERPROFILE") {
+        for folder in [".vscode", ".vscode-insiders", ".cursor"] {
+            push_unique(&mut roots, path.join(folder));
+        }
+    }
+    if let Some(path) = environment_path("APPDATA") {
+        push_unique(&mut roots, path.join("npm"));
+    }
+
+    let mut locked_roots = Vec::new();
+    if let Some(path) = windows_root {
+        push_unique(&mut locked_roots, path.join("Installer"));
+    }
+    if let Some(path) = environment_path("PROGRAMDATA") {
+        push_unique(&mut locked_roots, path.join("Package Cache"));
+    }
+
+    ProtectedLocations {
+        roots,
+        locked_roots,
     }
 }
 
