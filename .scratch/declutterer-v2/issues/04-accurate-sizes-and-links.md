@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 (Walker check on a real disk); 02 (Scan a typed folder)
 
-**Status:** ready-for-agent
+**Status:** complete
 
 **Spec:** `.scratch/declutterer-v2/spec.md`, user stories 21, 22, 31, 32. Where older docs differ, the spec applies.
 
