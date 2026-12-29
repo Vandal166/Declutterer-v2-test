@@ -4,7 +4,8 @@
 use std::{fs, path::Path, process::Command};
 
 use declutterer_core::{
-    Environment, Refusal, ScanEvent, Session, SystemEnvironment, Totals, VolumeKind,
+    Environment, Refusal, ScanControl, ScanEvent, ScanStatus, Session, SystemEnvironment, Totals,
+    VolumeKind,
 };
 use tempfile::TempDir;
 
@@ -67,7 +68,7 @@ fn scan(folder: &Path) -> Vec<ScanEvent> {
 
 fn final_totals(events: &[ScanEvent]) -> Totals {
     match events.last() {
-        Some(ScanEvent::Finished(totals)) => *totals,
+        Some(ScanEvent::Finished(result)) => result.progress.totals,
         other => panic!("the last event should be Finished, not {other:?}"),
     }
 }
@@ -102,17 +103,38 @@ fn totals_are_reported_while_the_scan_is_still_running() {
     let events = scan(fixture.path());
 
     assert!(
-        matches!(events.first(), Some(ScanEvent::Progress(first)) if first.files < 3),
+        matches!(events.first(), Some(ScanEvent::Progress(first)) if first.totals.files < 3),
         "a partial count should arrive first: {events:?}"
     );
     let counts: Vec<u64> = events
         .iter()
         .map(|event| match event {
-            ScanEvent::Progress(totals) | ScanEvent::Finished(totals) => totals.files,
+            ScanEvent::Progress(progress) => progress.totals.files,
+            ScanEvent::Finished(result) => result.progress.totals.files,
         })
         .collect();
     assert!(counts.is_sorted(), "counts should only grow: {counts:?}");
     assert_eq!(counts.last(), Some(&3));
+}
+
+#[test]
+fn a_cancelled_scan_returns_its_partial_result() {
+    let fixture = TempDir::new().unwrap();
+    write_file(&fixture.path().join("a.bin"), 4);
+    let session = Session::new(FakeEnvironment);
+    let plan = session.prepare(fixture.path().to_str().unwrap()).unwrap();
+    let control = ScanControl::new();
+    control.cancel();
+
+    let events: Vec<ScanEvent> = session.start_with_control(&plan, control).iter().collect();
+
+    match events.last() {
+        Some(ScanEvent::Finished(result)) => {
+            assert_eq!(result.status, ScanStatus::Partial { cancelled: true });
+            assert!(result.progress.visited >= result.progress.processed);
+        }
+        other => panic!("the cancelled scan should finish with a partial result: {other:?}"),
+    }
 }
 
 #[test]

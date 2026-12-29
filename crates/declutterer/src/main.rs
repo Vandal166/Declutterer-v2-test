@@ -4,9 +4,12 @@
 // No console window behind the app in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{path::PathBuf, sync::mpsc::Receiver, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
-use declutterer_core::{Refusal, ScanEvent, ScanPlan, Session, SystemEnvironment, Totals};
+use declutterer_core::{
+    Refusal, ScanEvent, ScanHandle, ScanPlan, ScanProgress, ScanResult, ScanStatus, Session,
+    SystemEnvironment, Totals,
+};
 use eframe::egui;
 
 /// How often the window redraws while a scan runs.
@@ -38,12 +41,13 @@ enum Stage {
     Summary(ScanPlan),
     Scanning {
         folder: PathBuf,
-        events: Receiver<ScanEvent>,
-        totals: Totals,
+        scan: ScanHandle,
+        progress: ScanProgress,
+        cancel_requested: bool,
     },
     Finished {
         folder: PathBuf,
-        totals: Totals,
+        result: ScanResult,
     },
 }
 
@@ -60,25 +64,23 @@ impl App {
     fn receive_scan_events(&mut self, ctx: &egui::Context) {
         let Stage::Scanning {
             folder,
-            events,
-            totals,
+            scan,
+            progress,
+            ..
         } = &mut self.stage
         else {
             return;
         };
-        let mut finished = false;
-        for event in events.try_iter() {
+        let mut finished = None;
+        for event in scan.try_iter() {
             match event {
-                ScanEvent::Progress(latest) => *totals = latest,
-                ScanEvent::Finished(last) => {
-                    *totals = last;
-                    finished = true;
-                }
+                ScanEvent::Progress(latest) => *progress = latest,
+                ScanEvent::Finished(result) => finished = Some(result),
             }
         }
-        if finished {
-            let (folder, totals) = (std::mem::take(folder), *totals);
-            self.stage = Stage::Finished { folder, totals };
+        if let Some(result) = finished {
+            let folder = std::mem::take(folder);
+            self.stage = Stage::Finished { folder, result };
         } else {
             ctx.request_repaint_after(REFRESH);
         }
@@ -110,7 +112,7 @@ impl App {
     }
 
     fn show_stage(&mut self, ui: &mut egui::Ui) {
-        match &self.stage {
+        match &mut self.stage {
             Stage::Choosing => {}
             Stage::Refused(refusal) => {
                 ui.colored_label(ui.visuals().error_fg_color, refusal.to_string());
@@ -124,19 +126,32 @@ impl App {
                 if ui.button("Start scan").clicked() {
                     self.stage = Stage::Scanning {
                         folder: plan.folder().to_path_buf(),
-                        events: self.session.start(plan),
-                        totals: Totals::default(),
+                        scan: self.session.start(plan),
+                        progress: ScanProgress::default(),
+                        cancel_requested: false,
                     };
                     ui.ctx().request_repaint();
                 }
             }
-            Stage::Scanning { folder, totals, .. } => {
+            Stage::Scanning {
+                folder,
+                scan,
+                progress,
+                cancel_requested,
+            } => {
                 ui.strong(format!("Scanning {}", folder.display()));
-                show_totals(ui, totals);
+                show_progress(ui, progress);
+                if *cancel_requested {
+                    ui.label("Stopping scan…");
+                } else if ui.button("Cancel scan").clicked() {
+                    scan.cancel();
+                    *cancel_requested = true;
+                }
             }
-            Stage::Finished { folder, totals } => {
+            Stage::Finished { folder, result } => {
                 ui.strong(format!("Finished scanning {}", folder.display()));
-                show_totals(ui, totals);
+                show_totals(ui, &result.progress.totals);
+                show_scan_status(ui, result);
             }
         }
     }
@@ -157,6 +172,51 @@ fn show_totals(ui: &mut egui::Ui, totals: &Totals) {
     ui.label(format!("Files: {}", totals.files));
     ui.label(format!("Folders: {}", totals.folders));
     ui.label(format!("Total size: {}", format_size(totals.bytes)));
+}
+
+fn show_progress(ui: &mut egui::Ui, progress: &ScanProgress) {
+    ui.label(format!("Phase: {}", progress.phase.description()));
+    ui.horizontal(|ui| {
+        ui.label(format!("Visited: {}", progress.visited));
+        ui.label(format!("Processed: {}", progress.processed));
+        ui.label(format!("Skipped: {}", progress.skipped));
+    });
+    show_totals(ui, &progress.totals);
+}
+
+fn show_scan_status(ui: &mut egui::Ui, result: &ScanResult) {
+    match result.status {
+        ScanStatus::Complete => {
+            ui.label("Status: Complete");
+        }
+        ScanStatus::Partial { cancelled: true } => {
+            ui.label(format!(
+                "Status: Partial; scan cancelled. {} path(s) skipped.",
+                result.progress.skipped
+            ));
+        }
+        ScanStatus::Partial { cancelled: false } => {
+            ui.label(format!(
+                "Status: Partial; could not read {} path(s).",
+                result.progress.skipped
+            ));
+        }
+    }
+
+    if !result.skipped_paths.is_empty() {
+        ui.collapsing(
+            format!("Skipped paths ({})", result.skipped_paths.len()),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        for skipped in &result.skipped_paths {
+                            ui.label(format!("{} — {}", skipped.path.display(), skipped.reason));
+                        }
+                    });
+            },
+        );
+    }
 }
 
 /// Binary units, as Windows uses: 1 KiB is 1,024 bytes.
