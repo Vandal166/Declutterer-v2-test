@@ -656,14 +656,22 @@ fn protected_build_outputs_are_suppressed_except_for_an_exact_root_opt_in() {
     write_file(&installed_project.join("package.json"), 1);
     write_file(&installed_project.join("node_modules/content.bin"), 8_192);
 
-    let locked_root = root.join("system").join("Installer");
+    let program_data_root = root.join("ProgramData");
+    let program_data_project = program_data_root.join("SharedApp");
+    write_file(&program_data_project.join("Cargo.toml"), 1);
+    write_file(&program_data_project.join("target/content.bin"), 10_240);
+
+    let locked_root = program_data_root.join("Package Cache");
     let locked_project = locked_root.join("Setup");
-    write_file(&locked_project.join("Cargo.toml"), 1);
-    write_file(&locked_project.join("target/content.bin"), 12_288);
+    write_file(&locked_project.join("package.json"), 1);
+    write_file(&locked_project.join("node_modules/content.bin"), 12_288);
 
     let environment = ProtectedEnvironment {
         locations: ProtectedLocations {
-            roots: vec![fs::canonicalize(&installed_root).unwrap()],
+            roots: vec![
+                fs::canonicalize(&installed_root).unwrap(),
+                fs::canonicalize(&program_data_root).unwrap(),
+            ],
             locked_roots: vec![fs::canonicalize(&locked_root).unwrap()],
         },
     };
@@ -681,6 +689,14 @@ fn protected_build_outputs_are_suppressed_except_for_an_exact_root_opt_in() {
     assert_eq!(
         opted_in_scan.build_outputs[0].class,
         BuildOutputClass::NodeModules
+    );
+
+    let program_data_events = scan_with_environment(&program_data_root, environment.clone());
+    let program_data_scan = final_result(&program_data_events);
+    assert_eq!(program_data_scan.build_outputs.len(), 1);
+    assert_eq!(
+        program_data_scan.build_outputs[0].class,
+        BuildOutputClass::Target
     );
 
     let locked_events = scan_with_environment(&locked_root, environment);

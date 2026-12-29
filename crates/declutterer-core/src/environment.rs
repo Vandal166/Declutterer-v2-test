@@ -163,6 +163,9 @@ fn system_protected_locations() -> ProtectedLocations {
             push_unique(&mut roots, path);
         }
     }
+    if let Some(path) = environment_path("PROGRAMDATA") {
+        push_unique(&mut roots, path);
+    }
     if let Some(path) = environment_path("LOCALAPPDATA") {
         push_unique(&mut roots, path.join("Programs"));
     }
