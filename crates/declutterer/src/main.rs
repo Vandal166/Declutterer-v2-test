@@ -7,8 +7,8 @@
 use std::{path::PathBuf, time::Duration};
 
 use declutterer_core::{
-    DriveInfo, FolderListing, Refusal, ScanEvent, ScanHandle, ScanPlan, ScanProgress, ScanResult,
-    ScanStatus, Session, SystemEnvironment, Totals,
+    BuildOutputCandidate, BuildOutputEvidence, DriveInfo, FolderListing, Refusal, ScanEvent,
+    ScanHandle, ScanPlan, ScanProgress, ScanResult, ScanStatus, Session, SystemEnvironment, Totals,
 };
 use eframe::egui;
 
@@ -167,6 +167,7 @@ impl App {
                 ui.strong(format!("Finished scanning {}", folder.display()));
                 show_totals(ui, &result.progress.totals);
                 show_scan_status(ui, result);
+                show_build_outputs(ui, &result.build_outputs);
             }
         }
 
@@ -322,6 +323,82 @@ fn show_totals(ui: &mut egui::Ui, totals: &Totals) {
     if totals.approximate_size {
         ui.small("Logical size was used where allocated size could not be read.");
     }
+}
+
+fn show_build_outputs(ui: &mut egui::Ui, candidates: &[BuildOutputCandidate]) {
+    ui.separator();
+    ui.collapsing("Build outputs", |ui| {
+        if candidates.is_empty() {
+            ui.label("No build output folders found.");
+        } else {
+            show_build_output_rows(ui, candidates, None, 0);
+        }
+    });
+}
+
+fn show_build_output_rows(
+    ui: &mut egui::Ui,
+    candidates: &[BuildOutputCandidate],
+    parent: Option<&std::path::Path>,
+    depth: usize,
+) {
+    for candidate in candidates
+        .iter()
+        .filter(|candidate| candidate.parent.as_deref() == parent)
+    {
+        with_build_output_indentation(ui, depth, |ui| {
+            ui.strong(format!(
+                "{} — {}",
+                candidate.class.label(),
+                candidate.path.display()
+            ));
+        });
+        with_build_output_indentation(ui, depth, |ui| {
+            let label = if candidate.approximate_size {
+                "Estimated recoverable size (approximate)"
+            } else {
+                "Estimated recoverable size"
+            };
+            ui.label(format!(
+                "{label}: {}",
+                format_size(candidate.estimated_recoverable_bytes)
+            ));
+        });
+        if candidate.logical_size_differs || candidate.approximate_size {
+            with_build_output_indentation(ui, depth, |ui| {
+                ui.small(format!(
+                    "Logical size: {}",
+                    format_size(candidate.logical_bytes)
+                ));
+            });
+        }
+        with_build_output_indentation(ui, depth, |ui| match &candidate.evidence {
+            BuildOutputEvidence::ProjectFile(path) => {
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy();
+                ui.label(format!(
+                    "Evidence: matching project file beside it ({name})"
+                ));
+            }
+            BuildOutputEvidence::NameOnly => {
+                ui.label("Evidence: matched by name only");
+            }
+        });
+        show_build_output_rows(ui, candidates, Some(&candidate.path), depth + 1);
+    }
+}
+
+fn with_build_output_indentation(
+    ui: &mut egui::Ui,
+    depth: usize,
+    show: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.add_space(depth as f32 * 16.0);
+        show(ui);
+    });
 }
 
 fn show_progress(ui: &mut egui::Ui, progress: &ScanProgress) {

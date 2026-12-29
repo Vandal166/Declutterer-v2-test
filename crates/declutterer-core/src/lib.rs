@@ -2,12 +2,16 @@
 
 use std::path::Path;
 
+mod build_output;
 mod environment;
 mod root;
 mod scan;
 mod walker;
 
-pub use environment::{DriveInfo, DriveSpace, Environment, SystemEnvironment, VolumeKind};
+pub use build_output::{BuildOutputCandidate, BuildOutputClass, BuildOutputEvidence};
+pub use environment::{
+    DriveInfo, DriveSpace, Environment, ProtectedLocations, SystemEnvironment, VolumeKind,
+};
 pub use root::{FolderListing, Refusal, ScanPlan};
 pub use scan::{
     ScanControl, ScanEvent, ScanHandle, ScanPhase, ScanProgress, ScanResult, ScanStatus,
@@ -67,6 +71,10 @@ impl<E: Environment> Session<E> {
     /// Starts a scan with a caller-owned cancellation signal. The same control
     /// can be used to cancel before the worker starts or while it is running.
     pub fn start_with_control(&self, plan: &ScanPlan, control: ScanControl) -> ScanHandle {
-        scan::start(plan.root.clone(), control)
+        scan::start(
+            plan.root.clone(),
+            control,
+            self.environment.protected_locations(),
+        )
     }
 }

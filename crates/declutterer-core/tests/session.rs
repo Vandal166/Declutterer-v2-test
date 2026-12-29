@@ -8,8 +8,8 @@ use std::{
 };
 
 use declutterer_core::{
-    DriveSpace, Environment, Refusal, ScanControl, ScanEvent, ScanStatus, Session,
-    SystemEnvironment, Totals, VolumeKind,
+    BuildOutputClass, BuildOutputEvidence, DriveSpace, Environment, ProtectedLocations, Refusal,
+    ScanControl, ScanEvent, ScanStatus, Session, SystemEnvironment, Totals, VolumeKind,
 };
 use tempfile::TempDir;
 
@@ -34,6 +34,21 @@ impl Environment for FakeEnvironment {
 
 struct DrivesEnvironment {
     roots: Vec<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+struct ProtectedEnvironment {
+    locations: ProtectedLocations,
+}
+
+impl Environment for ProtectedEnvironment {
+    fn volume_kind(&self, path: &Path) -> VolumeKind {
+        FakeEnvironment.volume_kind(path)
+    }
+
+    fn protected_locations(&self) -> ProtectedLocations {
+        self.locations.clone()
+    }
 }
 
 impl Environment for DrivesEnvironment {
@@ -98,7 +113,11 @@ fn link_folder(target: &Path, link: &Path) {
 
 /// Prepares and starts a scan of `folder`, and waits for every event.
 fn scan(folder: &Path) -> Vec<ScanEvent> {
-    let session = Session::new(FakeEnvironment);
+    scan_with_environment(folder, FakeEnvironment)
+}
+
+fn scan_with_environment(folder: &Path, environment: impl Environment) -> Vec<ScanEvent> {
+    let session = Session::new(environment);
     let plan = session.prepare(folder.to_str().unwrap()).unwrap();
     session.start(&plan).iter().collect()
 }
@@ -466,4 +485,263 @@ fn drive_overview_lists_fixed_and_removable_capacity_and_free_space_only() {
             free_bytes: 900,
         })
     );
+}
+#[test]
+fn build_outputs_cover_each_name_and_report_matching_project_evidence() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    let cases = [
+        ("target", BuildOutputClass::Target, "Cargo.toml", 8_192),
+        ("bin", BuildOutputClass::Bin, "App.csproj", 12_288),
+        ("obj", BuildOutputClass::Obj, "App.csproj", 16_384),
+        (
+            "node_modules",
+            BuildOutputClass::NodeModules,
+            "package.json",
+            20_480,
+        ),
+        (
+            ".venv",
+            BuildOutputClass::VirtualEnv,
+            "requirements.txt",
+            24_576,
+        ),
+    ];
+
+    for (name, _, _, size) in cases {
+        write_file(&root.join(name).join("contents.bin"), size);
+    }
+    for marker in [
+        "Cargo.toml",
+        "App.csproj",
+        "package.json",
+        "requirements.txt",
+    ] {
+        write_file(&root.join(marker), 1);
+    }
+
+    let events = scan(root);
+    let result = final_result(&events);
+    assert_eq!(result.build_outputs.len(), cases.len());
+    assert!(
+        result
+            .build_outputs
+            .windows(2)
+            .all(|pair| pair[0].estimated_recoverable_bytes >= pair[1].estimated_recoverable_bytes)
+    );
+
+    for (name, class, marker, _) in cases {
+        let candidate = result
+            .build_outputs
+            .iter()
+            .find(|candidate| candidate.path.file_name().unwrap() == name)
+            .unwrap_or_else(|| panic!("missing build output {name}"));
+        assert_eq!(candidate.class, class);
+        assert_eq!(
+            candidate.evidence,
+            BuildOutputEvidence::ProjectFile(fs::canonicalize(root.join(marker)).unwrap())
+        );
+        assert!(candidate.estimated_recoverable_bytes > 0);
+    }
+}
+
+#[test]
+fn build_outputs_without_project_files_are_reported_as_name_only() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    let names = ["target", "bin", "obj", "node_modules", ".venv"];
+    for (index, name) in names.iter().enumerate() {
+        write_file(&root.join(name).join("contents.bin"), 4_096 * (index + 1));
+    }
+
+    let events = scan(root);
+    let result = final_result(&events);
+
+    assert_eq!(result.build_outputs.len(), names.len());
+    for name in names {
+        let candidate = result
+            .build_outputs
+            .iter()
+            .find(|candidate| candidate.path.file_name().unwrap() == name)
+            .unwrap_or_else(|| panic!("missing build output {name}"));
+        assert_eq!(candidate.evidence, BuildOutputEvidence::NameOnly);
+    }
+}
+
+#[test]
+fn project_aware_build_outputs_stop_nested_search_but_name_only_matches_do_not() {
+    let project_root = TempDir::new().unwrap();
+    write_file(&project_root.path().join("Cargo.toml"), 1);
+    write_file(&project_root.path().join("target/deep/package.json"), 1);
+    write_file(
+        &project_root
+            .path()
+            .join("target/deep/node_modules/content.bin"),
+        12_000,
+    );
+    write_file(&project_root.path().join("target/deep/App.csproj"), 1);
+    write_file(
+        &project_root.path().join("target/deep/bin/content.bin"),
+        8_000,
+    );
+
+    let project_events = scan(project_root.path());
+    let project_candidates = &final_result(&project_events).build_outputs;
+    assert_eq!(project_candidates.len(), 1);
+    assert_eq!(project_candidates[0].class, BuildOutputClass::Target);
+    assert!(matches!(
+        project_candidates[0].evidence,
+        BuildOutputEvidence::ProjectFile(_)
+    ));
+
+    let name_only_root = TempDir::new().unwrap();
+    write_file(
+        &name_only_root.path().join("target/project/package.json"),
+        1,
+    );
+    write_file(
+        &name_only_root
+            .path()
+            .join("target/project/node_modules/content.bin"),
+        16_000,
+    );
+
+    let name_only_events = scan(name_only_root.path());
+    let nested_candidates = &final_result(&name_only_events).build_outputs;
+    let outer = nested_candidates
+        .iter()
+        .find(|candidate| candidate.class == BuildOutputClass::Target)
+        .unwrap();
+    let inner = nested_candidates
+        .iter()
+        .find(|candidate| candidate.class == BuildOutputClass::NodeModules)
+        .unwrap();
+    assert_eq!(outer.evidence, BuildOutputEvidence::NameOnly);
+    assert_eq!(inner.parent.as_deref(), Some(outer.path.as_path()));
+    assert_eq!(
+        inner.evidence,
+        BuildOutputEvidence::ProjectFile(
+            fs::canonicalize(name_only_root.path().join("target/project/package.json")).unwrap()
+        )
+    );
+}
+
+#[test]
+fn a_scan_root_named_as_build_output_is_reported() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path().join("target");
+    write_file(&fixture.path().join("Cargo.toml"), 1);
+    write_file(&root.join("contents.bin"), 12_000);
+
+    let events = scan(&root);
+    let candidates = &final_result(&events).build_outputs;
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].path, fs::canonicalize(&root).unwrap());
+    assert_eq!(candidates[0].class, BuildOutputClass::Target);
+    assert_eq!(
+        candidates[0].evidence,
+        BuildOutputEvidence::ProjectFile(
+            fs::canonicalize(fixture.path().join("Cargo.toml")).unwrap()
+        )
+    );
+}
+
+#[test]
+fn protected_build_outputs_are_suppressed_except_for_an_exact_root_opt_in() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    let installed_root = root.join("installed-apps");
+    let installed_project = installed_root.join("Editor");
+    write_file(&installed_project.join("package.json"), 1);
+    write_file(&installed_project.join("node_modules/content.bin"), 8_192);
+
+    let program_data_root = root.join("ProgramData");
+    let program_data_project = program_data_root.join("SharedApp");
+    write_file(&program_data_project.join("Cargo.toml"), 1);
+    write_file(&program_data_project.join("target/content.bin"), 10_240);
+
+    let locked_root = program_data_root.join("Package Cache");
+    let locked_project = locked_root.join("Setup");
+    write_file(&locked_project.join("package.json"), 1);
+    write_file(&locked_project.join("node_modules/content.bin"), 12_288);
+
+    let environment = ProtectedEnvironment {
+        locations: ProtectedLocations {
+            roots: vec![
+                fs::canonicalize(&installed_root).unwrap(),
+                fs::canonicalize(&program_data_root).unwrap(),
+            ],
+            locked_roots: vec![fs::canonicalize(&locked_root).unwrap()],
+        },
+    };
+
+    let broad_events = scan_with_environment(root, environment.clone());
+    let broad_scan = final_result(&broad_events);
+    assert!(
+        broad_scan.build_outputs.is_empty(),
+        "protected and locked build outputs should not surface in a broad scan"
+    );
+
+    let opted_in_events = scan_with_environment(&installed_root, environment.clone());
+    let opted_in_scan = final_result(&opted_in_events);
+    assert_eq!(opted_in_scan.build_outputs.len(), 1);
+    assert_eq!(
+        opted_in_scan.build_outputs[0].class,
+        BuildOutputClass::NodeModules
+    );
+
+    let program_data_events = scan_with_environment(&program_data_root, environment.clone());
+    let program_data_scan = final_result(&program_data_events);
+    assert_eq!(program_data_scan.build_outputs.len(), 1);
+    assert_eq!(
+        program_data_scan.build_outputs[0].class,
+        BuildOutputClass::Target
+    );
+
+    let locked_events = scan_with_environment(&locked_root, environment);
+    let locked_scan = final_result(&locked_events);
+    assert!(
+        locked_scan.build_outputs.is_empty(),
+        "locked roots stay suppressed when selected directly"
+    );
+}
+
+#[test]
+fn build_output_recovery_estimate_excludes_a_hard_link_with_an_outside_alias() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path().join("project");
+    write_file(&root.join("package.json"), 1);
+    let candidate_file = root.join("node_modules/shared.bin");
+    write_file(&candidate_file, 16_384);
+    fs::hard_link(&candidate_file, fixture.path().join("kept-outside.bin")).unwrap();
+
+    let events = scan(&root);
+    let candidate = final_result(&events)
+        .build_outputs
+        .iter()
+        .find(|candidate| candidate.class == BuildOutputClass::NodeModules)
+        .unwrap();
+
+    assert_eq!(candidate.estimated_recoverable_bytes, 0);
+}
+
+#[test]
+fn build_output_recovery_estimate_counts_in_candidate_hard_link_names_once() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path().join("project");
+    write_file(&root.join("package.json"), 1);
+    let candidate_file = root.join("node_modules/shared.bin");
+    write_file(&candidate_file, 16_384);
+    fs::hard_link(&candidate_file, root.join("node_modules/alias.bin")).unwrap();
+
+    let events = scan(&root);
+    let candidate = final_result(&events)
+        .build_outputs
+        .iter()
+        .find(|candidate| candidate.class == BuildOutputClass::NodeModules)
+        .unwrap();
+
+    assert_eq!(candidate.logical_bytes, 16_384);
+    assert!(candidate.estimated_recoverable_bytes > 0);
 }
