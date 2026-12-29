@@ -5,6 +5,7 @@ use std::path::Path;
 mod environment;
 mod root;
 mod scan;
+mod walker;
 
 pub use environment::{DriveInfo, DriveSpace, Environment, SystemEnvironment, VolumeKind};
 pub use root::{FolderListing, Refusal, ScanPlan};
