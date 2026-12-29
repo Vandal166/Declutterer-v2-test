@@ -1,9 +1,36 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Capacity and total free space reported by the operating system for a drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriveSpace {
+    pub capacity_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// A fixed or removable drive offered on the start screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveInfo {
+    pub root: PathBuf,
+    pub kind: VolumeKind,
+    /// Space can be unavailable if Windows cannot query a drive's capacity.
+    pub space: Option<DriveSpace>,
+}
 
 /// What the core needs to know about the machine. Tests supply their own.
 pub trait Environment {
     /// The kind of volume an absolute path is on. Must not touch the network.
     fn volume_kind(&self, path: &Path) -> VolumeKind;
+
+    /// Logical roots present on this machine. `Session` filters out network
+    /// and other non-local volume kinds before showing them to the user.
+    fn drive_roots(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Capacity and free space for a root, when the operating system can read it.
+    fn drive_space(&self, _root: &Path) -> Option<DriveSpace> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +76,40 @@ impl Environment for SystemEnvironment {
             DRIVE_REMOTE => VolumeKind::Network,
             _ => VolumeKind::Other,
         }
+    }
+
+    fn drive_roots(&self) -> Vec<PathBuf> {
+        use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+
+        // SAFETY: this reads the process's logical-drive bitmask and takes no pointers.
+        let mask = unsafe { GetLogicalDrives() };
+        (0..26)
+            .filter(|index| mask & (1u32 << index) != 0)
+            .map(|index| PathBuf::from(format!("{}:\\", char::from(b'A' + index as u8))))
+            .collect()
+    }
+
+    fn drive_space(&self, root: &Path) -> Option<DriveSpace> {
+        use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::HSTRING};
+
+        let root = HSTRING::from(root.to_string_lossy().as_ref());
+        let mut available_to_caller = 0;
+        let mut capacity = 0;
+        let mut free = 0;
+        // SAFETY: all output pointers refer to live local integers for this call.
+        unsafe {
+            GetDiskFreeSpaceExW(
+                &root,
+                Some(&mut available_to_caller),
+                Some(&mut capacity),
+                Some(&mut free),
+            )
+            .ok()?;
+        }
+        Some(DriveSpace {
+            capacity_bytes: capacity,
+            free_bytes: free,
+        })
     }
 }
 

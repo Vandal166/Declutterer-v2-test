@@ -1,10 +1,12 @@
 # Declutterer v2
 
-A disk cleanup tool for Windows, in early development. So far it scans a local
-folder that you type or paste and shows file and folder counts plus the
-allocated size estimate. It shows logical size when it differs. The app does
-not change, move or delete anything, saves nothing between runs and sends
-nothing off the device.
+A disk cleanup tool for Windows, in early development. It opens on the local
+fixed and removable drives with their capacity and free space. You can scan a
+whole drive, browse to a folder inside the app, or type or paste a local path.
+Each route shows a pre-scan summary before the scan starts. The app shows file
+and folder counts and total (logical) size while it scans. It does not change,
+move or delete anything, saves nothing between runs and sends nothing off the
+device.
 
 ## Run and test
 

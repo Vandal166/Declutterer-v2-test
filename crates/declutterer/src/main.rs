@@ -7,8 +7,8 @@
 use std::{path::PathBuf, time::Duration};
 
 use declutterer_core::{
-    Refusal, ScanEvent, ScanHandle, ScanPlan, ScanProgress, ScanResult, ScanStatus, Session,
-    SystemEnvironment, Totals,
+    DriveInfo, FolderListing, Refusal, ScanEvent, ScanHandle, ScanPlan, ScanProgress, ScanResult,
+    ScanStatus, Session, SystemEnvironment, Totals,
 };
 use eframe::egui;
 
@@ -17,7 +17,7 @@ const REFRESH: Duration = Duration::from_millis(100);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([600.0, 300.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -29,6 +29,7 @@ fn main() -> eframe::Result {
 
 struct App {
     session: Session<SystemEnvironment>,
+    drives: Vec<DriveInfo>,
     typed: String,
     stage: Stage,
 }
@@ -36,6 +37,8 @@ struct App {
 enum Stage {
     /// Waiting for a folder to check.
     Choosing,
+    /// Browsing one checked local folder inside the app.
+    Browsing(FolderListing),
     Refused(Refusal),
     /// The summary is on screen and nothing has been scanned.
     Summary(ScanPlan),
@@ -51,10 +54,20 @@ enum Stage {
     },
 }
 
+enum NavigationAction {
+    Overview,
+    RefreshDrives,
+    Browse(PathBuf),
+    Select(PathBuf),
+}
+
 impl App {
     fn new() -> Self {
+        let session = Session::new(SystemEnvironment);
+        let drives = session.drives();
         Self {
-            session: Session::new(SystemEnvironment),
+            session,
+            drives,
             typed: String::new(),
             stage: Stage::Choosing,
         }
@@ -112,8 +125,10 @@ impl App {
     }
 
     fn show_stage(&mut self, ui: &mut egui::Ui) {
+        let mut navigation = None;
         match &mut self.stage {
-            Stage::Choosing => {}
+            Stage::Choosing => navigation = show_drive_overview(ui, &self.drives),
+            Stage::Browsing(listing) => navigation = show_folder_browser(ui, listing),
             Stage::Refused(refusal) => {
                 ui.colored_label(ui.visuals().error_fg_color, refusal.to_string());
             }
@@ -154,7 +169,122 @@ impl App {
                 show_scan_status(ui, result);
             }
         }
+
+        if let Some(action) = navigation {
+            self.navigate(action);
+        }
     }
+
+    fn navigate(&mut self, action: NavigationAction) {
+        match action {
+            NavigationAction::Overview => self.stage = Stage::Choosing,
+            NavigationAction::RefreshDrives => {
+                self.drives = self.session.drives();
+                self.stage = Stage::Choosing;
+            }
+            NavigationAction::Browse(path) => {
+                if let Some(typed) = path.to_str() {
+                    self.typed = typed.to_owned();
+                }
+                self.stage = match self.session.browse_path(&path) {
+                    Ok(listing) => Stage::Browsing(listing),
+                    Err(refusal) => Stage::Refused(refusal),
+                };
+            }
+            NavigationAction::Select(path) => {
+                if let Some(typed) = path.to_str() {
+                    self.typed = typed.to_owned();
+                }
+                self.stage = match self.session.prepare_path(&path) {
+                    Ok(plan) => Stage::Summary(plan),
+                    Err(refusal) => Stage::Refused(refusal),
+                };
+            }
+        }
+    }
+}
+
+fn show_drive_overview(ui: &mut egui::Ui, drives: &[DriveInfo]) -> Option<NavigationAction> {
+    ui.strong("Choose a drive or folder to scan");
+    ui.label("Only local fixed and removable drives are listed.");
+    if ui.button("Refresh drives").clicked() {
+        return Some(NavigationAction::RefreshDrives);
+    }
+
+    let mut action = None;
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        if drives.is_empty() {
+            ui.label("No local fixed or removable drives were found.");
+        }
+        for drive in drives {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(drive.root.display().to_string());
+                    ui.label(match drive.kind {
+                        declutterer_core::VolumeKind::Fixed => "Fixed drive",
+                        declutterer_core::VolumeKind::Removable => "Removable drive",
+                        declutterer_core::VolumeKind::Network
+                        | declutterer_core::VolumeKind::Other => "Unavailable drive",
+                    });
+                });
+                match drive.space {
+                    Some(space) => ui.label(format!(
+                        "Capacity: {} · Free: {}",
+                        format_size(space.capacity_bytes),
+                        format_size(space.free_bytes)
+                    )),
+                    None => ui.label("Capacity and free space are unavailable."),
+                };
+                ui.horizontal(|ui| {
+                    if ui.button("Scan entire drive").clicked() {
+                        action = Some(NavigationAction::Select(drive.root.clone()));
+                    }
+                    if ui.button("Browse for a folder").clicked() {
+                        action = Some(NavigationAction::Browse(drive.root.clone()));
+                    }
+                });
+            });
+        }
+    });
+    action
+}
+
+fn show_folder_browser(ui: &mut egui::Ui, listing: &FolderListing) -> Option<NavigationAction> {
+    ui.strong("Choose a folder to scan");
+    ui.label(listing.folder.display().to_string());
+
+    let mut action = None;
+    ui.horizontal(|ui| {
+        if ui.button("Drives").clicked() {
+            action = Some(NavigationAction::Overview);
+        }
+        if let Some(parent) = listing.path().parent()
+            && parent != listing.path()
+            && ui.button("Up one folder").clicked()
+        {
+            action = Some(NavigationAction::Browse(parent.to_path_buf()));
+        }
+        if ui.button("Select this folder").clicked() {
+            action = Some(NavigationAction::Select(listing.path().to_path_buf()));
+        }
+    });
+    ui.separator();
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        if listing.folders.is_empty() {
+            ui.label("There are no child folders here.");
+        }
+        for folder in &listing.folders {
+            let name = folder
+                .file_name()
+                .unwrap_or(folder.as_os_str())
+                .to_string_lossy();
+            if ui.button(format!("Open {name}  ›")).clicked() {
+                action = Some(NavigationAction::Browse(folder.clone()));
+            }
+        }
+    });
+    action
 }
 
 impl eframe::App for App {
