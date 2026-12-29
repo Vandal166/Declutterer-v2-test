@@ -191,13 +191,13 @@ fn show_scan_status(ui: &mut egui::Ui, result: &ScanResult) {
         }
         ScanStatus::Partial { cancelled: true } => {
             ui.label(format!(
-                "Status: Partial; scan cancelled. {} path(s) skipped.",
+                "Status: Partial; scan cancelled. {} path(s) skipped in total.",
                 result.progress.skipped
             ));
         }
         ScanStatus::Partial { cancelled: false } => {
             ui.label(format!(
-                "Status: Partial; could not read {} path(s).",
+                "Status: Partial; some paths could not be read. {} path(s) skipped in total.",
                 result.progress.skipped
             ));
         }

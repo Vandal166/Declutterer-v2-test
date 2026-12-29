@@ -209,6 +209,13 @@ impl ScanFs for RealScanFs {
         &self,
         path: &Path,
     ) -> io::Result<Box<dyn Iterator<Item = io::Result<PathBuf>> + Send>> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "the path is no longer an ordinary folder",
+            ));
+        }
         let entries = fs::read_dir(path)?;
         Ok(Box::new(
             entries.map(|entry| entry.map(|entry| entry.path())),
@@ -340,7 +347,9 @@ fn walk(
         send_progress(&progress, events, &mut last_progress);
     }
 
-    let has_read_failure = skipped_paths.iter().any(SkippedPath::makes_scan_partial);
+    let has_read_failure = skipped_paths
+        .iter()
+        .any(|skipped| skipped.reason.makes_scan_partial());
     let status = if cancelled || has_read_failure {
         ScanStatus::Partial { cancelled }
     } else {
@@ -351,12 +360,6 @@ fn walk(
         progress,
         status,
         skipped_paths,
-    }
-}
-
-impl SkippedPath {
-    fn makes_scan_partial(&self) -> bool {
-        self.reason.makes_scan_partial()
     }
 }
 
@@ -505,6 +508,8 @@ mod tests {
         assert_eq!(result.status, ScanStatus::Partial { cancelled: false });
         assert_eq!(result.progress.totals.files, 1);
         assert_eq!(result.progress.totals.bytes, 17);
+        assert_eq!(result.progress.visited, 3);
+        assert_eq!(result.progress.processed, 2);
         assert_eq!(result.progress.skipped, 1);
         assert_eq!(result.skipped_paths.len(), 1);
         assert_eq!(result.skipped_paths[0].path, blocked);
@@ -537,6 +542,27 @@ mod tests {
                 .iter()
                 .any(|skipped| { skipped.reason == SkipReason::Cancelled })
         );
+    }
+
+    #[test]
+    fn a_path_that_changes_during_the_scan_is_reported_and_does_not_stop_siblings() {
+        let root = PathBuf::from("fixture");
+        let vanished = root.join("vanished.bin");
+        let readable_file = root.join("readable.bin");
+        let mut filesystem = FakeScanFs::new();
+        filesystem.add_folder(&root, &["vanished.bin", "readable.bin"]);
+        filesystem.files.insert(readable_file, 9);
+
+        let result = collect_scan(root, &ScanControl::new(), &filesystem);
+
+        assert_eq!(result.status, ScanStatus::Partial { cancelled: false });
+        assert_eq!(result.progress.totals.files, 1);
+        assert_eq!(result.progress.skipped, 1);
+        assert_eq!(result.skipped_paths[0].path, vanished);
+        assert!(matches!(
+            &result.skipped_paths[0].reason,
+            SkipReason::Changed(_)
+        ));
     }
 
     #[test]
