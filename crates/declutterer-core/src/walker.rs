@@ -184,8 +184,8 @@ impl Walker for SystemWalker {
     fn walk(&self, root: &Path, cancelled: &AtomicBool, visit: &mut dyn FnMut(WalkerItem)) -> bool {
         use std::sync::atomic::Ordering;
 
-        let mut pending = vec![(root.to_path_buf(), true)];
-        while let Some((folder, is_root)) = pending.pop() {
+        let mut pending_folders = vec![(root.to_path_buf(), true)];
+        while let Some((folder, is_root)) = pending_folders.pop() {
             if cancelled.load(Ordering::Acquire) {
                 return true;
             }
@@ -225,7 +225,7 @@ impl Walker for SystemWalker {
                 if kind.is_symlink() {
                     visit(WalkerItem::Link { path });
                 } else if metadata.is_dir() {
-                    pending.push((path, false));
+                    pending_folders.push((path, false));
                 } else if metadata.is_file() {
                     visit(WalkerItem::File {
                         logical_size: metadata.len(),
