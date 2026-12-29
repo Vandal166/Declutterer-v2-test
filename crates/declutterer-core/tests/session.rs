@@ -73,6 +73,13 @@ fn final_totals(events: &[ScanEvent]) -> Totals {
     }
 }
 
+fn final_result(events: &[ScanEvent]) -> &declutterer_core::ScanResult {
+    match events.last() {
+        Some(ScanEvent::Finished(result)) => result,
+        other => panic!("the last event should be Finished, not {other:?}"),
+    }
+}
+
 #[test]
 fn a_scan_counts_files_folders_and_total_size() {
     let fixture = TempDir::new().unwrap();
@@ -83,14 +90,11 @@ fn a_scan_counts_files_folders_and_total_size() {
 
     let totals = final_totals(&scan(fixture.path()));
 
-    assert_eq!(
-        totals,
-        Totals {
-            files: 3,
-            folders: 3,
-            bytes: 23
-        }
-    );
+    assert_eq!(totals.files, 3);
+    assert_eq!(totals.unique_files, 3);
+    assert_eq!(totals.folders, 3);
+    assert_eq!(totals.logical_bytes, 23);
+    assert!(!totals.approximate_size);
 }
 
 #[test]
@@ -147,14 +151,10 @@ fn hidden_files_and_folders_are_counted() {
 
     let totals = final_totals(&scan(fixture.path()));
 
-    assert_eq!(
-        totals,
-        Totals {
-            files: 2,
-            folders: 1,
-            bytes: 7
-        }
-    );
+    assert_eq!(totals.files, 2);
+    assert_eq!(totals.unique_files, 2);
+    assert_eq!(totals.folders, 1);
+    assert_eq!(totals.logical_bytes, 7);
 }
 
 #[test]
@@ -168,16 +168,92 @@ fn links_inside_the_folder_are_not_followed() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(outside.join("big.bin"), root.join("file-link")).unwrap();
 
-    let totals = final_totals(&scan(&root));
+    let events = scan(&root);
+    let result = final_result(&events);
+    assert_eq!(result.progress.totals.files, 1);
+    assert_eq!(result.progress.totals.folders, 0);
+    assert_eq!(result.progress.totals.logical_bytes, 2);
+    let expected_link = fs::canonicalize(&root).unwrap().join("folder-link");
+    assert!(result.skipped_paths.iter().any(|skipped| {
+        skipped.path == expected_link && skipped.reason == declutterer_core::SkipReason::Link
+    }));
+    assert_eq!(result.status, ScanStatus::Complete);
+}
 
-    assert_eq!(
-        totals,
-        Totals {
-            files: 1,
-            folders: 0,
-            bytes: 2
-        }
-    );
+#[test]
+fn selecting_a_link_as_the_scan_root_scans_its_target() {
+    let fixture = TempDir::new().unwrap();
+    let target = fixture.path().join("target");
+    write_file(&target.join("inside.bin"), 19);
+    let selected_link = fixture.path().join("selected-link");
+    link_folder(&target, &selected_link);
+
+    let events = scan(&selected_link);
+    let result = final_result(&events);
+
+    assert_eq!(result.progress.totals.files, 1);
+    assert_eq!(result.progress.totals.logical_bytes, 19);
+    assert_eq!(result.status, ScanStatus::Complete);
+}
+
+#[test]
+fn hard_link_names_count_as_one_stored_file() {
+    let one_name = TempDir::new().unwrap();
+    let first = one_name.path().join("first.bin");
+    write_file(&first, 8_193);
+    let single_totals = final_totals(&scan(one_name.path()));
+
+    let two_names = TempDir::new().unwrap();
+    let first = two_names.path().join("first.bin");
+    let alias = two_names.path().join("alias.bin");
+    write_file(&first, 8_193);
+    fs::hard_link(&first, &alias).unwrap();
+    let alias_totals = final_totals(&scan(two_names.path()));
+
+    assert_eq!(alias_totals.files, 2);
+    assert_eq!(alias_totals.unique_files, 1);
+    assert_eq!(alias_totals.hard_link_aliases, 1);
+    assert_eq!(alias_totals.bytes, single_totals.bytes);
+    assert_eq!(alias_totals.logical_bytes, single_totals.logical_bytes);
+}
+
+#[cfg(windows)]
+#[test]
+fn sparse_file_reports_allocated_size_and_logical_size() {
+    use std::{fs::OpenOptions, os::windows::io::AsRawHandle};
+    use windows::{
+        Win32::Foundation::HANDLE,
+        Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE},
+    };
+
+    let fixture = TempDir::new().unwrap();
+    let path = fixture.path().join("sparse.bin");
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle() as *mut std::ffi::c_void),
+            FSCTL_SET_SPARSE,
+            None,
+            0,
+            None,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    file.set_len(16 * 1024 * 1024).unwrap();
+
+    let totals = final_totals(&scan(fixture.path()));
+
+    assert_eq!(totals.logical_bytes, 16 * 1024 * 1024);
+    assert!(totals.bytes < totals.logical_bytes);
+    assert!(totals.logical_size_differs);
+    assert!(!totals.approximate_size);
 }
 
 #[test]

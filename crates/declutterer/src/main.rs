@@ -170,8 +170,28 @@ impl eframe::App for App {
 
 fn show_totals(ui: &mut egui::Ui, totals: &Totals) {
     ui.label(format!("Files: {}", totals.files));
+    if totals.hard_link_aliases > 0 {
+        ui.label(format!(
+            "Stored files: {} ({} hard-link aliases counted once)",
+            totals.unique_files, totals.hard_link_aliases
+        ));
+    }
     ui.label(format!("Folders: {}", totals.folders));
-    ui.label(format!("Total size: {}", format_size(totals.bytes)));
+    let size_label = if totals.approximate_size {
+        "Approximate allocated size"
+    } else {
+        "Allocated size"
+    };
+    ui.label(format!("{size_label}: {}", format_size(totals.bytes)));
+    if totals.logical_size_differs || totals.approximate_size {
+        ui.label(format!(
+            "Logical size: {}",
+            format_size(totals.logical_bytes)
+        ));
+    }
+    if totals.approximate_size {
+        ui.small("Logical size was used where allocated size could not be read.");
+    }
 }
 
 fn show_progress(ui: &mut egui::Ui, progress: &ScanProgress) {
