@@ -3,6 +3,7 @@
 mod environment;
 mod root;
 mod scan;
+mod walker;
 
 pub use environment::{Environment, SystemEnvironment, VolumeKind};
 pub use root::{Refusal, ScanPlan};
