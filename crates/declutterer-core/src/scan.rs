@@ -13,6 +13,7 @@ use std::{
 
 use crate::{
     build_output::{BuildOutputCandidate, BuildOutputDiscovery},
+    elevation::ElevationAvailability,
     environment::ProtectedLocations,
     walker::{SystemWalker, Walker, WalkerItem},
 };
@@ -136,6 +137,19 @@ pub struct ScanResult {
     pub status: ScanStatus,
     pub skipped_paths: Vec<SkippedPath>,
     pub build_outputs: Vec<BuildOutputCandidate>,
+}
+
+impl ScanResult {
+    /// An administrator rescan is useful only for access failures and must keep
+    /// the current account. A cancelled scan alone does not qualify.
+    pub fn offers_administrator_rescan(&self, elevation: ElevationAvailability) -> bool {
+        matches!(self.status, ScanStatus::Partial { .. })
+            && elevation == ElevationAvailability::SameAccount
+            && self
+                .skipped_paths
+                .iter()
+                .any(|skipped| matches!(skipped.reason, SkipReason::Inaccessible(_)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

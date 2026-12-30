@@ -7,8 +7,10 @@
 use std::{path::PathBuf, time::Duration};
 
 use declutterer_core::{
-    BuildOutputCandidate, BuildOutputEvidence, DriveInfo, FolderListing, Refusal, ScanEvent,
-    ScanHandle, ScanPlan, ScanProgress, ScanResult, ScanStatus, Session, SystemEnvironment, Totals,
+    BuildOutputCandidate, BuildOutputEvidence, DriveInfo, ElevationAvailability, FolderListing,
+    Refusal, ScanEvent, ScanHandle, ScanPlan, ScanProgress, ScanResult, ScanStatus, Session,
+    SystemEnvironment, Totals, administrator_elevation_availability, administrator_rescan_root,
+    request_administrator_rescan,
 };
 use eframe::egui;
 
@@ -32,6 +34,7 @@ struct App {
     drives: Vec<DriveInfo>,
     typed: String,
     stage: Stage,
+    elevation: ElevationAvailability,
 }
 
 enum Stage {
@@ -40,18 +43,31 @@ enum Stage {
     /// Browsing one checked local folder inside the app.
     Browsing(FolderListing),
     Refused(Refusal),
+    StartupError(String),
     /// The summary is on screen and nothing has been scanned.
     Summary(ScanPlan),
     Scanning {
-        folder: PathBuf,
+        plan: ScanPlan,
         scan: ScanHandle,
         progress: ScanProgress,
         cancel_requested: bool,
     },
     Finished {
-        folder: PathBuf,
+        plan: ScanPlan,
         result: ScanResult,
+        rescan_error: Option<String>,
     },
+}
+
+impl Stage {
+    fn scanning(session: &Session<SystemEnvironment>, plan: ScanPlan) -> Self {
+        Self::Scanning {
+            scan: session.start(&plan),
+            plan,
+            progress: ScanProgress::default(),
+            cancel_requested: false,
+        }
+    }
 }
 
 enum NavigationAction {
@@ -65,18 +81,31 @@ impl App {
     fn new() -> Self {
         let session = Session::new(SystemEnvironment);
         let drives = session.drives();
+        let mut typed = String::new();
+        let stage = match administrator_rescan_root() {
+            Ok(Some(root)) => match session.prepare_path(&root) {
+                Ok(plan) => {
+                    typed = plan.folder().to_string_lossy().into_owned();
+                    Stage::scanning(&session, plan)
+                }
+                Err(refusal) => Stage::Refused(refusal),
+            },
+            Ok(None) => Stage::Choosing,
+            Err(error) => Stage::StartupError(error.to_string()),
+        };
         Self {
             session,
             drives,
-            typed: String::new(),
-            stage: Stage::Choosing,
+            typed,
+            stage,
+            elevation: administrator_elevation_availability(),
         }
     }
 
     /// Takes whatever the scan has sent since the last frame, without waiting.
     fn receive_scan_events(&mut self, ctx: &egui::Context) {
         let Stage::Scanning {
-            folder,
+            plan,
             scan,
             progress,
             ..
@@ -92,8 +121,11 @@ impl App {
             }
         }
         if let Some(result) = finished {
-            let folder = std::mem::take(folder);
-            self.stage = Stage::Finished { folder, result };
+            self.stage = Stage::Finished {
+                plan: plan.clone(),
+                result,
+                rescan_error: None,
+            };
         } else {
             ctx.request_repaint_after(REFRESH);
         }
@@ -132,6 +164,9 @@ impl App {
             Stage::Refused(refusal) => {
                 ui.colored_label(ui.visuals().error_fg_color, refusal.to_string());
             }
+            Stage::StartupError(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+            }
             Stage::Summary(plan) => {
                 ui.strong("Before you scan");
                 ui.label(format!("Folder: {}", plan.folder().display()));
@@ -139,22 +174,17 @@ impl App {
                 ui.label("Links inside it are skipped: symlinks, junctions and mounted folders.");
                 ui.label("The scan uses your current permissions.");
                 if ui.button("Start scan").clicked() {
-                    self.stage = Stage::Scanning {
-                        folder: plan.folder().to_path_buf(),
-                        scan: self.session.start(plan),
-                        progress: ScanProgress::default(),
-                        cancel_requested: false,
-                    };
+                    self.stage = Stage::scanning(&self.session, plan.clone());
                     ui.ctx().request_repaint();
                 }
             }
             Stage::Scanning {
-                folder,
+                plan,
                 scan,
                 progress,
                 cancel_requested,
             } => {
-                ui.strong(format!("Scanning {}", folder.display()));
+                ui.strong(format!("Scanning {}", plan.folder().display()));
                 show_progress(ui, progress);
                 if *cancel_requested {
                     ui.label("Stopping scan…");
@@ -163,10 +193,26 @@ impl App {
                     *cancel_requested = true;
                 }
             }
-            Stage::Finished { folder, result } => {
-                ui.strong(format!("Finished scanning {}", folder.display()));
+            Stage::Finished {
+                plan,
+                result,
+                rescan_error,
+            } => {
+                ui.strong(format!("Finished scanning {}", plan.folder().display()));
                 show_totals(ui, &result.progress.totals);
                 show_scan_status(ui, result);
+                if result.offers_administrator_rescan(self.elevation) {
+                    ui.label("Some paths were inaccessible. An administrator scan may read more.");
+                    if ui.button("Rescan as administrator").clicked() {
+                        match request_administrator_rescan(plan) {
+                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(error) => *rescan_error = Some(error.to_string()),
+                        }
+                    }
+                }
+                if let Some(error) = rescan_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                }
                 show_build_outputs(ui, &result.build_outputs);
             }
         }
