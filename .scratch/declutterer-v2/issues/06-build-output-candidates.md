@@ -4,7 +4,7 @@
 
 **Blocked by:** 04 (Accurate sizes and links)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Spec:** `.scratch/declutterer-v2/spec.md`, user stories 25, 26, 29, 30, 36-39, 82. Where older docs differ, the spec applies.
 

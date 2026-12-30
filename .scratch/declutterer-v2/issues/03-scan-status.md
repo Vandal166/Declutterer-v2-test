@@ -4,7 +4,7 @@
 
 **Blocked by:** 02 (Scan a typed folder)
 
-**Status:** complete
+**Status:** resolved
 
 **Spec:** `.scratch/declutterer-v2/spec.md`, user stories 11, 12, 14-17. Where older docs differ, the spec applies.
 

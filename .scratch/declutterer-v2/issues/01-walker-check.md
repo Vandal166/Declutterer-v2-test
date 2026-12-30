@@ -33,11 +33,11 @@ exposes the Windows file-attribute API used by the spike.
 - Prints results to the console only. It has no write, move, delete, report-file, or log-file operation.
 - Added unit tests for cloud flags, conservative directory pruning, hard-link identity deduplication, and missing file IDs.
 
-Build and run from an elevated PowerShell window on Windows (Rust 1.88+):
+Build and run from an elevated PowerShell window on Windows (Rust 1.101.0+):
 
-~~~powershell
+```powershell
 cargo run --release -- C:\
-~~~
+```
 
 Run WizTree as Administrator on the same whole C: drive. On NTFS, its
 high-speed mode reads the MFT directly, and administrator rights are needed
@@ -61,13 +61,13 @@ excluded from this public issue.
 
 **Elapsed time**
 
-| Run | Walker | WizTree |
-| --- | ---: | ---: |
-| 1 | 5.564 s | 5.42 s |
-| 2 | 5.282 s | 5.44 s |
-| 3 | 5.238 s | 5.63 s |
-| **Median** | **5.282 s** | **5.44 s** |
-| Range | 5.238–5.564 s | 5.42–5.63 s |
+| Run        |        Walker |     WizTree |
+| ---------- | ------------: | ----------: |
+| 1          |       5.564 s |      5.42 s |
+| 2          |       5.282 s |      5.44 s |
+| 3          |       5.238 s |      5.63 s |
+| **Median** |   **5.282 s** |  **5.44 s** |
+| Range      | 5.238–5.564 s | 5.42–5.63 s |
 
 The walker median is 0.158 s (about 2.9%) faster than WizTree's median in
 these runs. This is near parity, not a statistically rigorous benchmark; the
@@ -77,17 +77,17 @@ supplied timing output.
 
 **Counts and size totals**
 
-| Measurement | Walker (latest run) | WizTree 4.19 |
-| --- | ---: | ---: |
-| Elevation | Administrator | Administrator |
-| Scan method | Parallel directory traversal (12 workers) | MFT mode expected on NTFS; not separately confirmed |
-| File paths / files | 1,266,163 | 1,267,323 |
-| Folders | 251,435 | 256,533 |
-| Total items | 1,517,598 | 1,523,856 |
-| Logical size | 471,902,432,612 bytes (439.49 GiB) | 458.0 displayed GB |
-| Allocated size | 472,448,717,808 bytes (440.00 GiB) | 445.6 displayed GB |
-| Metadata errors / missing metadata | 0 / 0 | Not reported |
-| Directory enumeration errors | 17 (access denied) | Not reported |
+| Measurement                        |                       Walker (latest run) |                                        WizTree 4.19 |
+| ---------------------------------- | ----------------------------------------: | --------------------------------------------------: |
+| Elevation                          |                             Administrator |                                       Administrator |
+| Scan method                        | Parallel directory traversal (12 workers) | MFT mode expected on NTFS; not separately confirmed |
+| File paths / files                 |                                 1,266,163 |                                           1,267,323 |
+| Folders                            |                                   251,435 |                                             256,533 |
+| Total items                        |                                 1,517,598 |                                           1,523,856 |
+| Logical size                       |        471,902,432,612 bytes (439.49 GiB) |                                  458.0 displayed GB |
+| Allocated size                     |        472,448,717,808 bytes (440.00 GiB) |                                  445.6 displayed GB |
+| Metadata errors / missing metadata |                                     0 / 0 |                                        Not reported |
+| Directory enumeration errors       |                        17 (access denied) |                                        Not reported |
 
 The later two walker runs were extremely consistent: 1,266,163 file paths and
 251,435 folders in each; allocated size differed by less than 100 KiB between

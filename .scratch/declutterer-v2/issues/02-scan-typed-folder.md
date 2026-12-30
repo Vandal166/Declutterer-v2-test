@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** complete
+**Status:** resolved
 
 **Spec:** `.scratch/declutterer-v2/spec.md`, user stories 5, 7-10, 13, 19, 20, 105, 106. Where older docs differ, the spec applies.
 
