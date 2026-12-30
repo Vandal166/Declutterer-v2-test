@@ -2,7 +2,7 @@
 name = "walker-check"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version.workspace = true
 publish = false
 description = "Read-only dua-core filesystem walker spike for Declutterer v2"
 

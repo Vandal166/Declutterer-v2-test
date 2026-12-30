@@ -4,5 +4,5 @@ members = ["crates/declutterer", "crates/declutterer-core", "spikes/walker-check
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.101.0"
 publish = false

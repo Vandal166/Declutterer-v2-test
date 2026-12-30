@@ -10,13 +10,13 @@ device.
 
 ## Run and test
 
-Install Rust 1.88 or newer and the Windows MSVC build tools, then from the
+Install Rust 1.101.0 or newer and the Windows MSVC build tools, then from the
 repository root:
 
-~~~powershell
+```powershell
 cargo run --release -p declutterer
 cargo test
-~~~
+```
 
 Tests build their fixtures in temporary folders and touch nothing else.
 
@@ -34,12 +34,12 @@ API.
 
 ## Run it on C:
 
-Install Rust 1.88 or newer and the Windows MSVC build tools. Open PowerShell
+Install Rust 1.101.0 or newer and the Windows MSVC build tools. Open PowerShell
 **as Administrator**, change to the repository root, and run:
 
-~~~powershell
+```powershell
 cargo run --release -p walker-check -- C:\
-~~~
+```
 
 Run WizTree as Administrator too, selecting the whole C: drive. On NTFS, its
 high-speed scan reads the Master File Table (MFT) directly; administrator
@@ -90,10 +90,10 @@ attributes but does not yet classify provider/cloud reparse tags.
 
 To build a standalone executable:
 
-~~~powershell
+```powershell
 cargo build --release -p walker-check
 .\target\release\walker-check.exe C:\
-~~~
+```
 
 ## Read-only boundary
 
