@@ -12,7 +12,7 @@ mod walker;
 
 pub use build_output::{
     BuildOutputCandidate, BuildOutputClass, BuildOutputEvidence, BuildOutputPreselection,
-    BuildOutputs, RecoveryEstimate,
+    BuildOutputSelectionBlock, BuildOutputs, RecoveryEstimate,
 };
 pub use elevation::{
     ElevationAvailability, administrator_elevation_availability, administrator_rescan_root,
@@ -29,12 +29,14 @@ pub use scan::{
 };
 
 pub struct Session<E: Environment> {
-    environment: E,
+    environment: std::sync::Arc<E>,
 }
 
 impl<E: Environment> Session<E> {
     pub fn new(environment: E) -> Self {
-        Self { environment }
+        Self {
+            environment: std::sync::Arc::new(environment),
+        }
     }
 
     /// Fixed and removable drives with their current capacity information.
@@ -57,21 +59,21 @@ impl<E: Environment> Session<E> {
     }
 
     pub fn prepare(&self, typed: &str) -> Result<ScanPlan, Refusal> {
-        root::check(typed, &self.environment)
+        root::check(typed, self.environment.as_ref())
     }
 
     /// Checks an exact filesystem path selected by the in-app browser.
     pub fn prepare_path(&self, path: &Path) -> Result<ScanPlan, Refusal> {
-        root::check_path(path, &self.environment)
+        root::check_path(path, self.environment.as_ref())
     }
 
     pub fn browse(&self, typed: &str) -> Result<FolderListing, Refusal> {
-        root::browse(typed, &self.environment)
+        root::browse(typed, self.environment.as_ref())
     }
 
     /// Lists child folders for an exact path selected by the in-app browser.
     pub fn browse_path(&self, path: &Path) -> Result<FolderListing, Refusal> {
-        root::browse_path(path, &self.environment)
+        root::browse_path(path, self.environment.as_ref())
     }
 
     /// Actual capacity and free space, read now, of the drive holding the
@@ -92,6 +94,7 @@ impl<E: Environment> Session<E> {
             control,
             self.environment.protected_locations(),
             self.environment.user_profile(),
+            self.environment.clone(),
         )
     }
 }

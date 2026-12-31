@@ -12,7 +12,33 @@ pub(crate) trait Walker: Send + Sync {
     fn walk(&self, root: &Path, cancelled: &AtomicBool, visit: &mut dyn FnMut(WalkerItem)) -> bool;
 }
 
-pub(crate) struct SystemWalker;
+pub(crate) struct SystemWalker {
+    environment: std::sync::Arc<dyn crate::Environment>,
+    #[cfg(windows)]
+    sync_roots: Vec<PathBuf>,
+}
+
+impl SystemWalker {
+    pub(crate) fn new(
+        environment: std::sync::Arc<dyn crate::Environment>,
+        sync_roots: Vec<PathBuf>,
+    ) -> Self {
+        #[cfg(not(windows))]
+        let _ = &sync_roots;
+        Self {
+            environment,
+            #[cfg(windows)]
+            sync_roots,
+        }
+    }
+
+    #[cfg(windows)]
+    fn in_sync_root(&self, path: &Path) -> bool {
+        self.sync_roots
+            .iter()
+            .any(|root| crate::build_output::path_is_within(path, root))
+    }
+}
 
 pub(crate) enum WalkerItem {
     Folder {
@@ -29,6 +55,9 @@ pub(crate) enum WalkerItem {
     Link {
         path: PathBuf,
     },
+    CloudOnly {
+        path: PathBuf,
+    },
     Error {
         path: PathBuf,
         error: io::Error,
@@ -41,24 +70,38 @@ impl Walker for SystemWalker {
         use dua_core::{FileAttributes, Options, Order, walk};
         use std::{sync::atomic::Ordering, thread};
 
+        if self.environment.is_cloud_only(root, None) {
+            visit(WalkerItem::CloudOnly {
+                path: root.to_path_buf(),
+            });
+            return false;
+        }
         let workers = thread::available_parallelism()
             .map(|count| count.get())
             .unwrap_or(1);
+        let environment = self.environment.clone();
+        let sync_roots = self.sync_roots.clone();
         let mut walker = walk(
             root,
             workers,
             Order::Completion,
             Options::default(),
-            |entry| {
+            move |entry| {
                 if entry.file_type.is_symlink() {
                     return false;
                 }
                 let Some(Ok(metadata)) = entry.metadata.as_ref() else {
                     return false;
                 };
-                !metadata
-                    .file_attributes()
-                    .contains(FileAttributes::REPARSE_POINT)
+                let attributes = metadata.file_attributes();
+                let path = entry.path();
+                if environment.is_cloud_only(&path, Some(attributes.bits())) {
+                    return false;
+                }
+                !attributes.contains(FileAttributes::REPARSE_POINT)
+                    || sync_roots
+                        .iter()
+                        .any(|root| crate::build_output::path_is_within(&path, root))
             },
         );
 
@@ -71,6 +114,14 @@ impl Walker for SystemWalker {
                 Ok(entry) => {
                     let path = entry.path();
                     let is_root = entry.depth == 0;
+                    if let Some(Ok(metadata)) = &entry.metadata
+                        && self
+                            .environment
+                            .is_cloud_only(&path, Some(metadata.file_attributes().bits()))
+                    {
+                        visit(WalkerItem::CloudOnly { path });
+                        continue;
+                    }
                     if entry.file_type.is_symlink() {
                         visit(WalkerItem::Link { path });
                         continue;
@@ -116,6 +167,7 @@ impl Walker for SystemWalker {
                     if metadata
                         .file_attributes()
                         .contains(FileAttributes::REPARSE_POINT)
+                        && !self.in_sync_root(&path)
                     {
                         visit(WalkerItem::Link { path });
                     } else if entry.file_type.is_dir() {
@@ -170,14 +222,12 @@ fn fallback_file_metadata(path: &Path) -> Option<(u64, Option<(u64, u64)>, Optio
 
 #[cfg(windows)]
 fn hard_link_count(path: &Path) -> Option<u64> {
-    use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    };
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
+    // The walker has already rejected links and cloud-only entries. A locally
+    // resident cloud file can still carry a reparse point.
     let information = file_information(path)?;
-    if information.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0)
-        != 0
-    {
+    if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
         return None;
     }
     Some(u64::from(information.nNumberOfLinks))
@@ -228,6 +278,10 @@ impl Walker for SystemWalker {
             if cancelled.load(Ordering::Acquire) {
                 return true;
             }
+            if self.environment.is_cloud_only(&folder, None) {
+                visit(WalkerItem::CloudOnly { path: folder });
+                continue;
+            }
             let entries = match fs::read_dir(&folder) {
                 Ok(entries) => entries,
                 Err(error) => {
@@ -256,6 +310,10 @@ impl Walker for SystemWalker {
                         continue;
                     }
                 };
+                if self.environment.is_cloud_only(&path, None) {
+                    visit(WalkerItem::CloudOnly { path });
+                    continue;
+                }
                 let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
                     Err(error) => {

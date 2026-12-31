@@ -14,7 +14,7 @@ use std::{
 use crate::{
     build_output::{BuildOutputDiscovery, BuildOutputs},
     elevation::ElevationAvailability,
-    environment::ProtectedLocations,
+    environment::{Environment, ProtectedLocations},
     walker::{SystemWalker, Walker, WalkerItem},
 };
 
@@ -83,6 +83,8 @@ impl Default for ScanPhase {
 pub enum SkipReason {
     /// Nested links and reparse points are intentionally not followed.
     Link,
+    /// Cloud-only entries are never opened or enumerated.
+    CloudOnly,
     /// The current user could not access the path.
     Inaccessible(String),
     /// The path disappeared or changed type during the scan.
@@ -104,7 +106,7 @@ impl SkipReason {
     }
 
     fn makes_scan_partial(&self) -> bool {
-        !matches!(self, Self::Link)
+        !matches!(self, Self::Link | Self::CloudOnly)
     }
 }
 
@@ -112,6 +114,9 @@ impl fmt::Display for SkipReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Link => formatter.write_str("Nested link or reparse point skipped by design"),
+            Self::CloudOnly => {
+                formatter.write_str("Cloud-only placeholder skipped to avoid downloading")
+            }
             Self::Inaccessible(detail) => write!(formatter, "Inaccessible or locked: {detail}"),
             Self::Changed(detail) => write!(formatter, "Path changed or disappeared: {detail}"),
             Self::Other(detail) => write!(formatter, "Could not read: {detail}"),
@@ -226,20 +231,24 @@ pub(crate) fn start(
     control: ScanControl,
     protected_locations: ProtectedLocations,
     user_profile: Option<PathBuf>,
+    environment: Arc<dyn Environment>,
 ) -> ScanHandle {
     let (events, receiver) = mpsc::channel();
     let worker_control = control.clone();
     let list_waiting = Arc::new(AtomicBool::new(false));
     let worker_list_waiting = Arc::clone(&list_waiting);
     thread::spawn(move || {
+        let sync_roots = environment.sync_roots();
+        let walker = SystemWalker::new(environment.clone(), sync_roots.clone().unwrap_or_default());
         let result = walk(
             root,
             &worker_control,
-            &SystemWalker,
+            &walker,
             &events,
             &worker_list_waiting,
             protected_locations,
             user_profile,
+            sync_roots,
         );
         let _ = events.send(ScanEvent::Finished(result));
     });
@@ -258,6 +267,7 @@ fn walk(
     list_waiting: &AtomicBool,
     protected_locations: ProtectedLocations,
     user_profile: Option<PathBuf>,
+    sync_roots: Option<Vec<PathBuf>>,
 ) -> ScanResult {
     let mut progress = ScanProgress::default();
     let mut skipped_paths = Vec::new();
@@ -265,6 +275,7 @@ fn walk(
     let mut last_list = None;
     let mut seen_files = HashSet::new();
     let mut build_outputs = BuildOutputDiscovery::new(&root, protected_locations, user_profile);
+    build_outputs.set_sync_roots(sync_roots);
 
     send_progress(&progress, events, &mut last_progress);
     let cancelled = filesystem.walk(&root, &control.cancelled, &mut |entry| {
@@ -309,6 +320,16 @@ fn walk(
                 } else {
                     progress.totals.hard_link_aliases += 1;
                 }
+            }
+            WalkerItem::CloudOnly { path } => {
+                progress.visited += 1;
+                build_outputs.visit_cloud_only(&path);
+                record_skip(
+                    &mut progress,
+                    &mut skipped_paths,
+                    path,
+                    SkipReason::CloudOnly,
+                );
             }
             WalkerItem::Link { path } => {
                 progress.visited += 1;
@@ -464,6 +485,7 @@ mod tests {
                 &AtomicBool::new(false),
                 ProtectedLocations::default(),
                 Some(PathBuf::from("profile")),
+                Some(Vec::new()),
             );
             let mut review = Review::default();
             review.update(result.build_outputs);
@@ -548,6 +570,7 @@ mod tests {
             &AtomicBool::new(false),
             ProtectedLocations::default(),
             None,
+            Some(Vec::new()),
         );
         let found_so_far = receiver
             .try_iter()
@@ -578,6 +601,7 @@ mod tests {
             &AtomicBool::new(false),
             ProtectedLocations::default(),
             None,
+            Some(Vec::new()),
         );
         assert_eq!(result.progress.totals.bytes, 73);
         assert_eq!(result.progress.totals.logical_bytes, 73);

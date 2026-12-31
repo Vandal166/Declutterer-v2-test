@@ -26,13 +26,26 @@ pub struct DriveInfo {
 }
 
 /// What the core needs to know about the machine. Tests supply their own.
-pub trait Environment {
+pub trait Environment: Send + Sync + 'static {
     /// The kind of volume an absolute path is on. Must not touch the network.
     fn volume_kind(&self, path: &Path) -> VolumeKind;
 
     /// Protected application and system roots recognized on this machine.
     fn protected_locations(&self) -> ProtectedLocations {
         ProtectedLocations::default()
+    }
+
+    /// Roots registered with Windows sync providers.
+    /// None means Windows could not report its registered sync roots.
+    fn sync_roots(&self) -> Option<Vec<PathBuf>> {
+        Some(Vec::new())
+    }
+
+    /// Whether an entry requires fetching data from a remote store. The walker
+    /// supplies Windows directory-entry attributes when already available.
+    /// Callers without those attributes can pass None.
+    fn is_cloud_only(&self, _path: &Path, _attributes: Option<u32>) -> bool {
+        false
     }
 
     /// The user's profile directory, when known.
@@ -132,6 +145,27 @@ impl Environment for SystemEnvironment {
         })
     }
 
+    fn sync_roots(&self) -> Option<Vec<PathBuf>> {
+        system_sync_roots()
+    }
+
+    fn is_cloud_only(&self, path: &Path, attributes: Option<u32>) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        };
+        let attributes = attributes.or_else(|| {
+            std::fs::symlink_metadata(path)
+                .ok()
+                .map(|metadata| metadata.file_attributes())
+        });
+        let remote = FILE_ATTRIBUTE_OFFLINE.0
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
+        attributes.is_some_and(|attributes| attributes & remote != 0)
+    }
+
     fn protected_locations(&self) -> ProtectedLocations {
         system_protected_locations()
     }
@@ -140,6 +174,40 @@ impl Environment for SystemEnvironment {
         let profile = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty())?;
         std::fs::canonicalize(PathBuf::from(profile)).ok()
     }
+}
+
+#[cfg(windows)]
+fn system_sync_roots() -> Option<Vec<PathBuf>> {
+    use windows::{
+        Storage::{IStorageItem, Provider::StorageProviderSyncRootManager},
+        Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+        core::Interface,
+    };
+
+    // SAFETY: this runs on the scan worker. Balance successful initialization
+    // after all WinRT objects have been released.
+    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+        return None;
+    }
+    let roots = (|| {
+        let registered = StorageProviderSyncRootManager::GetCurrentSyncRoots()?;
+        let mut roots = Vec::new();
+        for index in 0..registered.Size()? {
+            let item = registered
+                .GetAt(index)?
+                .Path()?
+                .cast::<IStorageItem>()?
+                .Path()?;
+            if !item.is_empty() {
+                roots.push(PathBuf::from(item.to_string()));
+            }
+        }
+        windows::core::Result::Ok(roots)
+    })()
+    .ok();
+    // SAFETY: matches the successful RoInitialize above.
+    unsafe { RoUninitialize() };
+    roots
 }
 
 #[cfg(windows)]
