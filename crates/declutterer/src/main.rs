@@ -11,10 +11,10 @@ use std::{
 };
 
 use declutterer_core::{
-    BuildOutputCandidate, BuildOutputEvidence, DriveInfo, DriveSpace, ElevationAvailability,
-    FolderListing, Refusal, Review, ScanEvent, ScanHandle, ScanPlan, ScanProgress, ScanResult,
-    ScanStatus, Session, SkippedPath, SystemEnvironment, TickState, Totals,
-    administrator_elevation_availability, administrator_rescan_root, display_path,
+    BuildOutputCandidate, BuildOutputEvidence, BuildOutputPreselection, DriveInfo, DriveSpace,
+    ElevationAvailability, FolderListing, Refusal, Review, ScanEvent, ScanHandle, ScanPlan,
+    ScanProgress, ScanResult, ScanStatus, Session, SkippedPath, SystemEnvironment, TickState,
+    Totals, administrator_elevation_availability, administrator_rescan_root, display_path,
     request_administrator_rescan,
 };
 use eframe::egui;
@@ -607,6 +607,19 @@ fn show_build_output_details(
             ui.label("Evidence: matched by name only");
         }
     }
+    let reason = match candidate.preselection {
+        BuildOutputPreselection::Eligible => "Matching project file and fully read folder",
+        BuildOutputPreselection::ScanRoot => "The scan root is left for you to choose",
+        BuildOutputPreselection::NameOnly => "No matching project file",
+        BuildOutputPreselection::ProfileLocation => {
+            "Contains the user profile or is inside its AppData or dot folders"
+        }
+        BuildOutputPreselection::UnknownProfile => "The user profile location is unavailable",
+        BuildOutputPreselection::ProtectedLocation => "In or around a protected location",
+        BuildOutputPreselection::ContainsDatabase => "Folder contains a database file",
+        BuildOutputPreselection::Incomplete => "Folder has not been fully read",
+    };
+    ui.small(format!("Preselection: {reason}"));
 }
 
 fn with_build_output_indentation(

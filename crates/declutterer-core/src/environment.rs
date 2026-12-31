@@ -35,6 +35,11 @@ pub trait Environment {
         ProtectedLocations::default()
     }
 
+    /// The user's profile directory, when known.
+    fn user_profile(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Logical roots present on this machine. `Session` filters out network
     /// and other non-local volume kinds before showing them to the user.
     fn drive_roots(&self) -> Vec<PathBuf> {
@@ -129,6 +134,11 @@ impl Environment for SystemEnvironment {
 
     fn protected_locations(&self) -> ProtectedLocations {
         system_protected_locations()
+    }
+
+    fn user_profile(&self) -> Option<PathBuf> {
+        let profile = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty())?;
+        std::fs::canonicalize(PathBuf::from(profile)).ok()
     }
 }
 

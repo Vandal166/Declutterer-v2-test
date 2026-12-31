@@ -225,6 +225,7 @@ pub(crate) fn start(
     root: PathBuf,
     control: ScanControl,
     protected_locations: ProtectedLocations,
+    user_profile: Option<PathBuf>,
 ) -> ScanHandle {
     let (events, receiver) = mpsc::channel();
     let worker_control = control.clone();
@@ -238,6 +239,7 @@ pub(crate) fn start(
             &events,
             &worker_list_waiting,
             protected_locations,
+            user_profile,
         );
         let _ = events.send(ScanEvent::Finished(result));
     });
@@ -255,13 +257,14 @@ fn walk(
     events: &Sender<ScanEvent>,
     list_waiting: &AtomicBool,
     protected_locations: ProtectedLocations,
+    user_profile: Option<PathBuf>,
 ) -> ScanResult {
     let mut progress = ScanProgress::default();
     let mut skipped_paths = Vec::new();
     let mut last_progress = None;
     let mut last_list = None;
     let mut seen_files = HashSet::new();
-    let mut build_outputs = BuildOutputDiscovery::new(&root, protected_locations);
+    let mut build_outputs = BuildOutputDiscovery::new(&root, protected_locations, user_profile);
 
     send_progress(&progress, events, &mut last_progress);
     let cancelled = filesystem.walk(&root, &control.cancelled, &mut |entry| {
@@ -329,7 +332,12 @@ fn walk(
         );
     }
 
-    let build_outputs = build_outputs.finish();
+    let unread_paths: Vec<_> = skipped_paths
+        .iter()
+        .filter(|skip| !matches!(skip.reason, SkipReason::Link))
+        .map(|skip| skip.path.clone())
+        .collect();
+    let build_outputs = build_outputs.finish(cancelled, &unread_paths);
     let has_read_failure = skipped_paths
         .iter()
         .any(|skipped| skipped.reason.makes_scan_partial());
@@ -406,6 +414,74 @@ mod tests {
 
     struct MissingAllocationWalker;
 
+    struct InterruptedBuildWalker {
+        cancelled: bool,
+    }
+
+    impl Walker for InterruptedBuildWalker {
+        fn walk(
+            &self,
+            root: &std::path::Path,
+            _cancelled: &AtomicBool,
+            visit: &mut dyn FnMut(WalkerItem),
+        ) -> bool {
+            for project in ["readable", "interrupted"] {
+                visit(WalkerItem::File {
+                    path: root.join(project).join("Cargo.toml"),
+                    logical_size: 1,
+                    allocated_size: Some(1),
+                    file_id: None,
+                    hard_link_count: None,
+                });
+                visit(WalkerItem::File {
+                    path: root.join(project).join("target/output"),
+                    logical_size: 10,
+                    allocated_size: Some(10),
+                    file_id: None,
+                    hard_link_count: None,
+                });
+            }
+            if !self.cancelled {
+                visit(WalkerItem::Error {
+                    path: root.join("interrupted/target/private"),
+                    error: io::Error::from(io::ErrorKind::PermissionDenied),
+                });
+            }
+            self.cancelled
+        }
+    }
+
+    #[test]
+    fn interrupted_folders_are_never_preselected() {
+        for cancelled in [false, true] {
+            let root = PathBuf::from("fixture");
+            let (sender, _receiver) = mpsc::channel();
+            let result = walk(
+                root.clone(),
+                &ScanControl::new(),
+                &InterruptedBuildWalker { cancelled },
+                &sender,
+                &AtomicBool::new(false),
+                ProtectedLocations::default(),
+                Some(PathBuf::from("profile")),
+            );
+            let mut review = Review::default();
+            review.update(result.build_outputs);
+            assert_eq!(
+                review.tick_state(&root.join("interrupted/target")),
+                TickState::Unticked
+            );
+            assert_eq!(
+                review.tick_state(&root.join("readable/target")),
+                if cancelled {
+                    TickState::Unticked
+                } else {
+                    TickState::Ticked
+                }
+            );
+        }
+    }
+
     impl Walker for MissingAllocationWalker {
         fn walk(
             &self,
@@ -471,6 +547,7 @@ mod tests {
             &sender,
             &AtomicBool::new(false),
             ProtectedLocations::default(),
+            None,
         );
         let found_so_far = receiver
             .try_iter()
@@ -500,6 +577,7 @@ mod tests {
             &sender,
             &AtomicBool::new(false),
             ProtectedLocations::default(),
+            None,
         );
         assert_eq!(result.progress.totals.bytes, 73);
         assert_eq!(result.progress.totals.logical_bytes, 73);
