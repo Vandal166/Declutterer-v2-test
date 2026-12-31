@@ -5,11 +5,14 @@ use std::path::Path;
 mod build_output;
 mod elevation;
 mod environment;
+mod review;
 mod root;
 mod scan;
 mod walker;
 
-pub use build_output::{BuildOutputCandidate, BuildOutputClass, BuildOutputEvidence};
+pub use build_output::{
+    BuildOutputCandidate, BuildOutputClass, BuildOutputEvidence, BuildOutputs, RecoveryEstimate,
+};
 pub use elevation::{
     ElevationAvailability, administrator_elevation_availability, administrator_rescan_root,
     request_administrator_rescan,
@@ -17,7 +20,8 @@ pub use elevation::{
 pub use environment::{
     DriveInfo, DriveSpace, Environment, ProtectedLocations, SystemEnvironment, VolumeKind,
 };
-pub use root::{FolderListing, Refusal, ScanPlan};
+pub use review::{Review, TickState};
+pub use root::{FolderListing, Refusal, ScanPlan, display_path};
 pub use scan::{
     ScanControl, ScanEvent, ScanHandle, ScanPhase, ScanProgress, ScanResult, ScanStatus,
     SkipReason, SkippedPath, Totals,
@@ -67,6 +71,12 @@ impl<E: Environment> Session<E> {
     /// Lists child folders for an exact path selected by the in-app browser.
     pub fn browse_path(&self, path: &Path) -> Result<FolderListing, Refusal> {
         root::browse_path(path, &self.environment)
+    }
+
+    /// Actual capacity and free space, read now, of the drive holding the
+    /// planned scan. Selection estimates are never added to it.
+    pub fn volume_space(&self, plan: &ScanPlan) -> Option<DriveSpace> {
+        self.environment.drive_space(&plan.root)
     }
 
     pub fn start(&self, plan: &ScanPlan) -> ScanHandle {

@@ -17,7 +17,7 @@ fn result(status: ScanStatus, reasons: Vec<SkipReason>) -> ScanResult {
                 reason,
             })
             .collect(),
-        build_outputs: Vec::new(),
+        build_outputs: Default::default(),
     }
 }
 
@@ -71,7 +71,7 @@ fn starting_again_at_the_same_root_builds_a_fresh_result() {
             .iter()
             .find_map(|event| match event {
                 ScanEvent::Finished(result) => Some(result),
-                ScanEvent::Progress(_) => None,
+                ScanEvent::Progress(_) | ScanEvent::BuildOutputs(_) => None,
             })
             .unwrap()
     };

@@ -5,14 +5,14 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender, TryIter},
+        mpsc::{self, Receiver, Sender},
     },
     thread,
     time::{Duration, Instant},
 };
 
 use crate::{
-    build_output::{BuildOutputCandidate, BuildOutputDiscovery},
+    build_output::{BuildOutputDiscovery, BuildOutputs},
     elevation::ElevationAvailability,
     environment::ProtectedLocations,
     walker::{SystemWalker, Walker, WalkerItem},
@@ -20,6 +20,10 @@ use crate::{
 
 /// Shortest gap between two progress events.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Shortest gap between two candidate lists. Each holds every candidate, so
+/// they are sent less often than the counters.
+const LIST_INTERVAL: Duration = Duration::from_millis(250);
 
 /// What has been counted so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,7 +140,7 @@ pub struct ScanResult {
     pub progress: ScanProgress,
     pub status: ScanStatus,
     pub skipped_paths: Vec<SkippedPath>,
-    pub build_outputs: Vec<BuildOutputCandidate>,
+    pub build_outputs: BuildOutputs,
 }
 
 impl ScanResult {
@@ -156,6 +160,9 @@ impl ScanResult {
 pub enum ScanEvent {
     /// Running counters while the scan goes on.
     Progress(ScanProgress),
+    /// The build-output folders found so far, replacing any earlier list. More
+    /// can appear, and their evidence and estimates can still change.
+    BuildOutputs(BuildOutputs),
     /// The final result, whether complete or partial. Always the last event.
     Finished(ScanResult),
 }
@@ -181,6 +188,9 @@ impl ScanControl {
 pub struct ScanHandle {
     events: Receiver<ScanEvent>,
     control: ScanControl,
+    /// Set while a candidate list waits to be read, so that lists cannot pile
+    /// up behind a window that has stopped reading.
+    list_waiting: Arc<AtomicBool>,
 }
 
 impl ScanHandle {
@@ -188,12 +198,20 @@ impl ScanHandle {
         self.control.cancel();
     }
 
-    pub fn try_iter(&self) -> TryIter<'_, ScanEvent> {
-        self.events.try_iter()
+    pub fn try_iter(&self) -> impl Iterator<Item = ScanEvent> {
+        self.events
+            .try_iter()
+            .inspect(|event| self.note_read(event))
     }
 
-    pub fn iter(&self) -> mpsc::Iter<'_, ScanEvent> {
-        self.events.iter()
+    pub fn iter(&self) -> impl Iterator<Item = ScanEvent> {
+        self.events.iter().inspect(|event| self.note_read(event))
+    }
+
+    fn note_read(&self, event: &ScanEvent) {
+        if matches!(event, ScanEvent::BuildOutputs(_)) {
+            self.list_waiting.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -210,12 +228,15 @@ pub(crate) fn start(
 ) -> ScanHandle {
     let (events, receiver) = mpsc::channel();
     let worker_control = control.clone();
+    let list_waiting = Arc::new(AtomicBool::new(false));
+    let worker_list_waiting = Arc::clone(&list_waiting);
     thread::spawn(move || {
         let result = walk(
             root,
             &worker_control,
             &SystemWalker,
             &events,
+            &worker_list_waiting,
             protected_locations,
         );
         let _ = events.send(ScanEvent::Finished(result));
@@ -223,6 +244,7 @@ pub(crate) fn start(
     ScanHandle {
         events: receiver,
         control,
+        list_waiting,
     }
 }
 
@@ -231,11 +253,13 @@ fn walk(
     control: &ScanControl,
     filesystem: &impl Walker,
     events: &Sender<ScanEvent>,
+    list_waiting: &AtomicBool,
     protected_locations: ProtectedLocations,
 ) -> ScanResult {
     let mut progress = ScanProgress::default();
     let mut skipped_paths = Vec::new();
     let mut last_progress = None;
+    let mut last_list = None;
     let mut seen_files = HashSet::new();
     let mut build_outputs = BuildOutputDiscovery::new(&root, protected_locations);
 
@@ -293,6 +317,7 @@ fn walk(
             }
         }
         send_progress(&progress, events, &mut last_progress);
+        send_build_outputs(&mut build_outputs, events, list_waiting, &mut last_list);
     });
 
     if cancelled {
@@ -353,9 +378,31 @@ fn send_progress(
     }
 }
 
+/// Sends the candidates found so far, if they have changed, the last list has
+/// been read and enough time has passed.
+fn send_build_outputs(
+    build_outputs: &mut BuildOutputDiscovery,
+    events: &Sender<ScanEvent>,
+    list_waiting: &AtomicBool,
+    last_list: &mut Option<Instant>,
+) {
+    if list_waiting.load(Ordering::Acquire)
+        || last_list.is_some_and(|sent| sent.elapsed() < LIST_INTERVAL)
+    {
+        return;
+    }
+    if let Some(found) = build_outputs.list_if_changed() {
+        list_waiting.store(true, Ordering::Release);
+        if events.send(ScanEvent::BuildOutputs(found)).is_ok() {
+            *last_list = Some(Instant::now());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{RecoveryEstimate, Review, TickState};
 
     struct MissingAllocationWalker;
 
@@ -381,6 +428,68 @@ mod tests {
         }
     }
 
+    /// Reports a nested folder and the build folder around it before the
+    /// project file beside that build folder. The Windows walker can do this,
+    /// because it reports entries as directory reads finish.
+    struct LateProjectFileWalker;
+
+    impl Walker for LateProjectFileWalker {
+        fn walk(
+            &self,
+            root: &std::path::Path,
+            _cancelled: &AtomicBool,
+            visit: &mut dyn FnMut(WalkerItem),
+        ) -> bool {
+            visit(WalkerItem::Folder {
+                path: root.join("target/app/node_modules"),
+                is_root: false,
+            });
+            visit(WalkerItem::Folder {
+                path: root.join("target"),
+                is_root: false,
+            });
+            visit(WalkerItem::File {
+                path: root.join("Cargo.toml"),
+                logical_size: 1,
+                allocated_size: Some(1),
+                file_id: None,
+                hard_link_count: None,
+            });
+            false
+        }
+    }
+
+    #[test]
+    fn a_tick_is_dropped_when_its_folder_stops_being_a_candidate() {
+        let root = PathBuf::from("fixture");
+        let nested = root.join("target/app/node_modules");
+        let (sender, receiver) = mpsc::channel();
+        let result = walk(
+            root,
+            &ScanControl::new(),
+            &LateProjectFileWalker,
+            &sender,
+            &AtomicBool::new(false),
+            ProtectedLocations::default(),
+        );
+        let found_so_far = receiver
+            .try_iter()
+            .find_map(|event| match event {
+                ScanEvent::BuildOutputs(found) => Some(found),
+                _ => None,
+            })
+            .expect("a list should arrive during the walk");
+        let mut review = Review::default();
+        review.update(found_so_far);
+        review.set_ticked(&nested, true);
+        assert_eq!(review.tick_state(&nested), TickState::Ticked);
+
+        review.update(result.build_outputs);
+
+        assert_eq!(review.tick_state(&nested), TickState::Unticked);
+        assert_eq!(review.selected_recovery(), RecoveryEstimate::default());
+    }
+
     #[test]
     fn logical_size_is_used_and_marked_approximate_when_allocation_is_missing() {
         let (sender, _receiver) = mpsc::channel();
@@ -389,6 +498,7 @@ mod tests {
             &ScanControl::new(),
             &MissingAllocationWalker,
             &sender,
+            &AtomicBool::new(false),
             ProtectedLocations::default(),
         );
         assert_eq!(result.progress.totals.bytes, 73);

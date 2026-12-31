@@ -1,9 +1,19 @@
 //! Checks a typed path before anything is scanned.
 
 use std::{
+    borrow::Cow,
     fmt, fs, io,
     path::{Path, PathBuf},
 };
+
+/// A readable path for the interface. Keep the original path for filesystem operations.
+pub fn display_path(path: &Path) -> Cow<'_, str> {
+    let text = path.to_string_lossy();
+    match without_verbatim_prefix(&text) {
+        Some(plain) => Cow::Owned(plain.to_owned()),
+        None => text,
+    }
+}
 
 use crate::{Environment, VolumeKind};
 
@@ -172,4 +182,31 @@ fn without_verbatim_prefix(path: &str) -> Option<&str> {
 /// `\\server\share`, `\\?\UNC\...` and device paths such as `\\.\C:`.
 fn starts_with_two_separators(path: &str) -> bool {
     matches!(path.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_path;
+    use std::path::Path;
+
+    #[test]
+    fn displays_local_verbatim_paths_without_changing_the_original() {
+        let path = Path::new(r"\\?\F:\Microsoft Visual Studio\2022\Community\VB\Bin");
+        assert_eq!(
+            display_path(path),
+            r"F:\Microsoft Visual Studio\2022\Community\VB\Bin"
+        );
+        assert_eq!(
+            path.as_os_str(),
+            r"\\?\F:\Microsoft Visual Studio\2022\Community\VB\Bin"
+        );
+        assert_eq!(
+            display_path(Path::new(r"F:\project\bin")),
+            r"F:\project\bin"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share")),
+            r"\\?\UNC\server\share"
+        );
+    }
 }
