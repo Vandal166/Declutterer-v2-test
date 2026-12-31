@@ -179,7 +179,13 @@ impl Environment for SystemEnvironment {
 #[cfg(windows)]
 fn system_sync_roots() -> Option<Vec<PathBuf>> {
     use windows::{
-        Storage::{IStorageItem, Provider::StorageProviderSyncRootManager},
+        Storage::{
+            IStorageItem,
+            Provider::{
+                IStorageProviderSyncRootManagerStatics, StorageProviderSyncRootInfo,
+                StorageProviderSyncRootManager,
+            },
+        },
         Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
         core::Interface,
     };
@@ -190,7 +196,24 @@ fn system_sync_roots() -> Option<Vec<PathBuf>> {
         return None;
     }
     let roots = (|| {
-        let registered = StorageProviderSyncRootManager::GetCurrentSyncRoots().ok()?;
+        // The generated static method caches its activation factory across
+        // apartments. Acquire and release it within this apartment instead.
+        let factory = windows::core::imp::load_factory::<
+            StorageProviderSyncRootManager,
+            IStorageProviderSyncRootManagerStatics,
+        >()
+        .ok()?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the factory implements this vtable and raw is a valid output
+        // pointer for the returned IVectorView.
+        unsafe {
+            (Interface::vtable(&factory).GetCurrentSyncRoots)(Interface::as_raw(&factory), &mut raw)
+        }
+        .ok()
+        .ok()?;
+        // SAFETY: the successful call returned an owned IVectorView reference.
+        let registered: windows_collections::IVectorView<StorageProviderSyncRootInfo> =
+            unsafe { windows::core::Type::from_abi(raw) }.ok()?;
         let mut roots = Vec::new();
         for index in 0..registered.Size().ok()? {
             let item = registered
