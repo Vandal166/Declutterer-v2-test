@@ -1,14 +1,19 @@
-//! The desktop window. It shows what the core reports; scanning, and the rules
-//! about what may be scanned, live in `declutterer-core`.
+//! The desktop window. It shows what the core reports; scanning, ticking,
+//! estimates and the rules about what may be scanned live in `declutterer-core`.
 
 // No console window behind the app in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use declutterer_core::{
-    BuildOutputCandidate, BuildOutputEvidence, DriveInfo, FolderListing, Refusal, ScanEvent,
-    ScanHandle, ScanPlan, ScanProgress, ScanResult, ScanStatus, Session, SystemEnvironment, Totals,
+    BuildOutputCandidate, BuildOutputEvidence, DriveInfo, DriveSpace, FolderListing, Refusal,
+    Review, ScanEvent, ScanHandle, ScanPlan, ScanProgress, ScanResult, ScanStatus, Session,
+    SkippedPath, SystemEnvironment, TickState, Totals, display_path,
 };
 use eframe::egui;
 
@@ -17,7 +22,7 @@ const REFRESH: Duration = Duration::from_millis(100);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 480.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 640.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -43,14 +48,20 @@ enum Stage {
     /// The summary is on screen and nothing has been scanned.
     Summary(ScanPlan),
     Scanning {
-        folder: PathBuf,
+        plan: ScanPlan,
         scan: ScanHandle,
         progress: ScanProgress,
         cancel_requested: bool,
+        review: Review,
+        /// Read when the scan started.
+        space: Option<DriveSpace>,
     },
     Finished {
-        folder: PathBuf,
+        plan: ScanPlan,
         result: ScanResult,
+        review: Review,
+        /// Read again when the scan finished.
+        space: Option<DriveSpace>,
     },
 }
 
@@ -59,6 +70,7 @@ enum NavigationAction {
     RefreshDrives,
     Browse(PathBuf),
     Select(PathBuf),
+    StartScan,
 }
 
 impl App {
@@ -76,9 +88,9 @@ impl App {
     /// Takes whatever the scan has sent since the last frame, without waiting.
     fn receive_scan_events(&mut self, ctx: &egui::Context) {
         let Stage::Scanning {
-            folder,
             scan,
             progress,
+            review,
             ..
         } = &mut self.stage
         else {
@@ -88,14 +100,25 @@ impl App {
         for event in scan.try_iter() {
             match event {
                 ScanEvent::Progress(latest) => *progress = latest,
+                ScanEvent::BuildOutputs(found) => review.update(found),
                 ScanEvent::Finished(result) => finished = Some(result),
             }
         }
-        if let Some(result) = finished {
-            let folder = std::mem::take(folder);
-            self.stage = Stage::Finished { folder, result };
-        } else {
+        let Some(result) = finished else {
             ctx.request_repaint_after(REFRESH);
+            return;
+        };
+        if let Stage::Scanning {
+            plan, mut review, ..
+        } = std::mem::replace(&mut self.stage, Stage::Choosing)
+        {
+            review.update(result.build_outputs.clone());
+            self.stage = Stage::Finished {
+                space: self.session.volume_space(&plan),
+                plan,
+                result,
+                review,
+            };
         }
     }
 
@@ -139,22 +162,19 @@ impl App {
                 ui.label("Links inside it are skipped: symlinks, junctions and mounted folders.");
                 ui.label("The scan uses your current permissions.");
                 if ui.button("Start scan").clicked() {
-                    self.stage = Stage::Scanning {
-                        folder: plan.folder().to_path_buf(),
-                        scan: self.session.start(plan),
-                        progress: ScanProgress::default(),
-                        cancel_requested: false,
-                    };
+                    navigation = Some(NavigationAction::StartScan);
                     ui.ctx().request_repaint();
                 }
             }
             Stage::Scanning {
-                folder,
+                plan,
                 scan,
                 progress,
                 cancel_requested,
+                review,
+                space,
             } => {
-                ui.strong(format!("Scanning {}", folder.display()));
+                ui.strong(format!("Scanning {}", plan.folder().display()));
                 show_progress(ui, progress);
                 if *cancel_requested {
                     ui.label("Stopping scan…");
@@ -162,12 +182,26 @@ impl App {
                     scan.cancel();
                     *cancel_requested = true;
                 }
+                show_overview(ui, None, progress.skipped, review, *space);
+                show_scrolling_results(ui, |ui| {
+                    show_totals(ui, &progress.totals);
+                    show_build_outputs(ui, review, true);
+                });
             }
-            Stage::Finished { folder, result } => {
-                ui.strong(format!("Finished scanning {}", folder.display()));
-                show_totals(ui, &result.progress.totals);
-                show_scan_status(ui, result);
-                show_build_outputs(ui, &result.build_outputs);
+            Stage::Finished {
+                plan,
+                result,
+                review,
+                space,
+            } => {
+                ui.strong(format!("Finished scanning {}", plan.folder().display()));
+                let status = Some(result.status);
+                show_overview(ui, status, result.progress.skipped, review, *space);
+                show_scrolling_results(ui, |ui| {
+                    show_totals(ui, &result.progress.totals);
+                    show_skipped_paths(ui, &result.skipped_paths);
+                    show_build_outputs(ui, review, false);
+                });
             }
         }
 
@@ -200,6 +234,18 @@ impl App {
                     Ok(plan) => Stage::Summary(plan),
                     Err(refusal) => Stage::Refused(refusal),
                 };
+            }
+            NavigationAction::StartScan => {
+                if let Stage::Summary(plan) = std::mem::replace(&mut self.stage, Stage::Choosing) {
+                    self.stage = Stage::Scanning {
+                        scan: self.session.start(&plan),
+                        space: self.session.volume_space(&plan),
+                        plan,
+                        progress: ScanProgress::default(),
+                        cancel_requested: false,
+                        review: Review::default(),
+                    };
+                }
             }
         }
     }
@@ -325,68 +371,200 @@ fn show_totals(ui: &mut egui::Ui, totals: &Totals) {
     }
 }
 
-fn show_build_outputs(ui: &mut egui::Ui, candidates: &[BuildOutputCandidate]) {
+/// Where the scan stands, what it found, what is ticked and what is free.
+fn show_overview(
+    ui: &mut egui::Ui,
+    status: Option<ScanStatus>,
+    skipped: u64,
+    review: &Review,
+    space: Option<DriveSpace>,
+) {
     ui.separator();
-    ui.collapsing("Build outputs", |ui| {
-        if candidates.is_empty() {
-            ui.label("No build output folders found.");
+    let state = match status {
+        None => "Scanning, so figures are not final",
+        Some(ScanStatus::Complete) => "Complete",
+        Some(ScanStatus::Partial { cancelled: true }) => "Partial; scan cancelled",
+        Some(ScanStatus::Partial { cancelled: false }) => "Partial; some paths could not be read",
+    };
+    ui.label(format!("Status: {state} · Skipped paths: {skipped}"));
+
+    let counts = review.candidates().counts_by_class();
+    if counts.is_empty() {
+        ui.label(if status.is_none() {
+            "Build output candidates: none found yet"
         } else {
-            show_build_output_rows(ui, candidates, None, 0);
+            "Build output candidates: none found"
+        });
+    } else {
+        let by_class: Vec<_> = counts
+            .iter()
+            .map(|(class, count)| format!("{}: {count}", class.label()))
+            .collect();
+        let total: usize = counts.values().sum();
+        ui.label(format!(
+            "Build output candidates: {total} ({})",
+            by_class.join(", ")
+        ));
+    }
+
+    // One line whatever is ticked: an extra line here would move the rows
+    // under the pointer as they are ticked.
+    let selected = review.selected_recovery();
+    let mut estimate = format!(
+        "Selected, estimated recoverable: {}",
+        format_size(selected.estimated_recoverable_bytes)
+    );
+    if selected.approximate_size {
+        estimate.push_str(" (approximate)");
+    }
+    if selected.logical_size_differs || selected.approximate_size {
+        estimate.push_str(&format!(
+            " · logical size {}",
+            format_size(selected.logical_bytes)
+        ));
+    }
+    ui.strong(estimate);
+    ui.small("A hard-linked file counts only when all its names are ticked.");
+
+    // Measured on the drive, so it is never combined with the estimate.
+    match space {
+        Some(space) => ui.label(format!(
+            "Actual free space on this drive: {} of {}",
+            format_size(space.free_bytes),
+            format_size(space.capacity_bytes)
+        )),
+        None => ui.label("Actual free space on this drive: unavailable"),
+    };
+}
+
+/// Scrolls what is below the overview, so the overview stays in view while
+/// rows further down are ticked.
+fn show_scrolling_results(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt("results")
+        .auto_shrink(false)
+        .show(ui, contents);
+}
+
+fn show_build_outputs(ui: &mut egui::Ui, review: &mut Review, scanning: bool) {
+    ui.separator();
+    egui::CollapsingHeader::new("Build outputs")
+        .default_open(true)
+        .show(ui, |ui| {
+            if review.candidates().is_empty() {
+                ui.label(if scanning {
+                    "No build output folders found yet."
+                } else {
+                    "No build output folders found."
+                });
+                return;
+            }
+            if scanning {
+                ui.small("Listed as found. Sorted by size when the scan finishes.");
+            }
+            if let Some((path, ticked)) = show_build_output_tree(ui, review) {
+                review.set_ticked(&path, ticked);
+            }
+        });
+}
+
+/// Draws the candidates, nested ones under their parents, and returns the tick
+/// the user changed, if any.
+fn show_build_output_tree(ui: &mut egui::Ui, review: &Review) -> Option<(PathBuf, bool)> {
+    let mut rows: HashMap<Option<&Path>, Vec<&BuildOutputCandidate>> = HashMap::new();
+    for candidate in review.candidates().iter() {
+        rows.entry(candidate.parent.as_deref())
+            .or_default()
+            .push(candidate);
+    }
+    let mut toggled = None;
+    show_build_output_rows(ui, review, &rows, None, 0, &mut toggled);
+    toggled
+}
+
+fn show_build_output_rows<'a>(
+    ui: &mut egui::Ui,
+    review: &'a Review,
+    rows: &HashMap<Option<&'a Path>, Vec<&'a BuildOutputCandidate>>,
+    parent: Option<&'a Path>,
+    depth: usize,
+    toggled: &mut Option<(PathBuf, bool)>,
+) {
+    for candidate in rows.get(&parent).into_iter().flatten() {
+        // Rows can move during a scan. An id from the path keeps a click on the
+        // folder it was aimed at.
+        ui.push_id(&candidate.path, |ui| {
+            show_build_output_row(ui, review, candidate, depth, toggled);
+        });
+        show_build_output_rows(ui, review, rows, Some(&candidate.path), depth + 1, toggled);
+    }
+}
+
+fn show_build_output_row(
+    ui: &mut egui::Ui,
+    review: &Review,
+    candidate: &BuildOutputCandidate,
+    depth: usize,
+    toggled: &mut Option<(PathBuf, bool)>,
+) {
+    let state = review.tick_state(&candidate.path);
+    with_build_output_indentation(ui, depth, |ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        let mut ticked = state != TickState::Unticked;
+        let title = format!(
+            "{} — {}",
+            candidate.class.label(),
+            display_path(&candidate.path)
+        );
+        let checkbox = egui::Checkbox::new(&mut ticked, egui::RichText::new(title).strong());
+        if ui.add(checkbox).changed() {
+            *toggled = Some((candidate.path.clone(), ticked));
         }
+    });
+    with_build_output_indentation(ui, depth, |ui| {
+        // Lines the details up with the text beside the checkbox.
+        ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+        ui.vertical(|ui| show_build_output_details(ui, candidate, state));
     });
 }
 
-fn show_build_output_rows(
+fn show_build_output_details(
     ui: &mut egui::Ui,
-    candidates: &[BuildOutputCandidate],
-    parent: Option<&std::path::Path>,
-    depth: usize,
+    candidate: &BuildOutputCandidate,
+    state: TickState,
 ) {
-    for candidate in candidates
-        .iter()
-        .filter(|candidate| candidate.parent.as_deref() == parent)
-    {
-        with_build_output_indentation(ui, depth, |ui| {
-            ui.strong(format!(
-                "{} — {}",
-                candidate.class.label(),
-                candidate.path.display()
-            ));
-        });
-        with_build_output_indentation(ui, depth, |ui| {
-            let label = if candidate.approximate_size {
-                "Estimated recoverable size (approximate)"
-            } else {
-                "Estimated recoverable size"
-            };
+    if state == TickState::IncludedByParent {
+        ui.small("Included with the folder above. Untick to preserve this folder.");
+    }
+    let label = if candidate.approximate_size {
+        "Estimated recoverable size (approximate)"
+    } else {
+        "Estimated recoverable size"
+    };
+    ui.label(format!(
+        "{label}: {}",
+        format_size(candidate.estimated_recoverable_bytes)
+    ));
+    if candidate.logical_size_differs || candidate.approximate_size {
+        ui.small(format!(
+            "Logical size: {}",
+            format_size(candidate.logical_bytes)
+        ));
+    }
+    match &candidate.evidence {
+        BuildOutputEvidence::ProjectFile(path) => {
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
             ui.label(format!(
-                "{label}: {}",
-                format_size(candidate.estimated_recoverable_bytes)
+                "Evidence: matching project file beside it ({name})"
             ));
-        });
-        if candidate.logical_size_differs || candidate.approximate_size {
-            with_build_output_indentation(ui, depth, |ui| {
-                ui.small(format!(
-                    "Logical size: {}",
-                    format_size(candidate.logical_bytes)
-                ));
-            });
         }
-        with_build_output_indentation(ui, depth, |ui| match &candidate.evidence {
-            BuildOutputEvidence::ProjectFile(path) => {
-                let name = path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy();
-                ui.label(format!(
-                    "Evidence: matching project file beside it ({name})"
-                ));
-            }
-            BuildOutputEvidence::NameOnly => {
-                ui.label("Evidence: matched by name only");
-            }
-        });
-        show_build_output_rows(ui, candidates, Some(&candidate.path), depth + 1);
+        BuildOutputEvidence::NameOnly => {
+            ui.label("Evidence: matched by name only");
+        }
     }
 }
 
@@ -396,7 +574,7 @@ fn with_build_output_indentation(
     show: impl FnOnce(&mut egui::Ui),
 ) {
     ui.horizontal(|ui| {
-        ui.add_space(depth as f32 * 16.0);
+        ui.add_space(depth as f32 * 24.0);
         show(ui);
     });
 }
@@ -406,43 +584,24 @@ fn show_progress(ui: &mut egui::Ui, progress: &ScanProgress) {
     ui.horizontal(|ui| {
         ui.label(format!("Visited: {}", progress.visited));
         ui.label(format!("Processed: {}", progress.processed));
-        ui.label(format!("Skipped: {}", progress.skipped));
     });
-    show_totals(ui, &progress.totals);
 }
 
-fn show_scan_status(ui: &mut egui::Ui, result: &ScanResult) {
-    match result.status {
-        ScanStatus::Complete => {
-            ui.label("Status: Complete");
-        }
-        ScanStatus::Partial { cancelled: true } => {
-            ui.label(format!(
-                "Status: Partial; scan cancelled. {} path(s) skipped in total.",
-                result.progress.skipped
-            ));
-        }
-        ScanStatus::Partial { cancelled: false } => {
-            ui.label(format!(
-                "Status: Partial; some paths could not be read. {} path(s) skipped in total.",
-                result.progress.skipped
-            ));
-        }
-    }
-
-    if !result.skipped_paths.is_empty() {
-        ui.collapsing(
-            format!("Skipped paths ({})", result.skipped_paths.len()),
-            |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(120.0)
-                    .show(ui, |ui| {
-                        for skipped in &result.skipped_paths {
-                            ui.label(format!("{} — {}", skipped.path.display(), skipped.reason));
-                        }
-                    });
-            },
-        );
+fn show_skipped_paths(ui: &mut egui::Ui, skipped_paths: &[SkippedPath]) {
+    if !skipped_paths.is_empty() {
+        ui.collapsing(format!("Skipped paths ({})", skipped_paths.len()), |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for skipped in skipped_paths {
+                        ui.label(format!(
+                            "{} — {}",
+                            display_path(&skipped.path),
+                            skipped.reason
+                        ));
+                    }
+                });
+        });
     }
 }
 

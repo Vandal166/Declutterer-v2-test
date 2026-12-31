@@ -1,0 +1,112 @@
+//! What the user has ticked among the candidates a scan has found.
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+
+use crate::build_output::{BuildOutputs, RecoveryEstimate};
+
+/// Whether a candidate is part of the selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TickState {
+    Unticked,
+    Ticked,
+    /// Included by a ticked ancestor. It can be unticked to preserve its subtree.
+    IncludedByParent,
+}
+
+/// The candidates found by one scan and the ones the user has ticked.
+#[derive(Debug, Default)]
+pub struct Review {
+    found: BuildOutputs,
+    ticked: HashSet<PathBuf>,
+    excluded: HashSet<PathBuf>,
+    /// Rows the user explicitly preserved, even if later evidence hides them.
+    preserved_rows: HashSet<PathBuf>,
+}
+
+impl Review {
+    /// Takes the latest candidate list from the scan. Ticks on folders that are
+    /// no longer candidates are dropped, so nothing unseen stays selected.
+    pub fn update(&mut self, found: BuildOutputs) {
+        let found = found.with_preserved(&self.preserved_rows);
+        self.ticked.retain(|path| found.position(path).is_some());
+        self.excluded.retain(|path| found.position(path).is_some());
+        self.preserved_rows
+            .retain(|path| found.position(path).is_some());
+        self.found = found;
+    }
+
+    pub fn candidates(&self) -> &BuildOutputs {
+        &self.found
+    }
+
+    /// Ticks or unticks a listed candidate, including one selected by a parent.
+    pub fn set_ticked(&mut self, path: &Path, ticked: bool) {
+        let Some(position) = self.found.position(path) else {
+            return;
+        };
+        let inherited = self.selected_ancestor(position);
+        if ticked {
+            if self.tick_state(path) != TickState::Unticked {
+                return;
+            }
+            self.excluded.retain(|other| !other.starts_with(path));
+            if !inherited {
+                self.ticked.insert(path.to_path_buf());
+            }
+        } else {
+            self.ticked.remove(path);
+            if inherited {
+                // Preserving a subtree also removes any explicit selections inside it.
+                self.ticked.retain(|other| !other.starts_with(path));
+                self.excluded.retain(|other| !other.starts_with(path));
+                self.excluded.insert(path.to_path_buf());
+                self.preserved_rows.insert(path.to_path_buf());
+            } else {
+                self.excluded.remove(path);
+            }
+        }
+    }
+
+    pub fn tick_state(&self, path: &Path) -> TickState {
+        let Some(position) = self.found.position(path) else {
+            return TickState::Unticked;
+        };
+        if self.excluded.contains(path) {
+            TickState::Unticked
+        } else if self.selected_ancestor(position) {
+            TickState::IncludedByParent
+        } else if self.ticked.contains(path) {
+            TickState::Ticked
+        } else {
+            TickState::Unticked
+        }
+    }
+
+    fn selected_ancestor(&self, position: usize) -> bool {
+        for outer in self.found.containing(position) {
+            let path = &self.found[outer].path;
+            if self.excluded.contains(path) {
+                return false;
+            }
+            if self.ticked.contains(path) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// What removing the selection would free. Bytes under both a parent and a
+    /// child count once, as does a file with several names. A hard-linked file
+    /// counts only when all its names are selected.
+    pub fn selected_recovery(&self) -> RecoveryEstimate {
+        let selected: Vec<bool> = self
+            .found
+            .iter()
+            .map(|candidate| self.tick_state(&candidate.path) != TickState::Unticked)
+            .collect();
+        self.found.recovery(&selected)
+    }
+}

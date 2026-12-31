@@ -41,7 +41,8 @@ pub trait Environment {
         Vec::new()
     }
 
-    /// Capacity and free space for a root, when the operating system can read it.
+    /// Capacity and free space of the drive holding `root`, a drive root or any
+    /// folder on it, when the operating system can read it.
     fn drive_space(&self, _root: &Path) -> Option<DriveSpace> {
         None
     }
