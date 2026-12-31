@@ -13,7 +13,7 @@ use std::{
 use declutterer_core::{
     BuildOutputCandidate, BuildOutputEvidence, DriveInfo, DriveSpace, FolderListing, Refusal,
     Review, ScanEvent, ScanHandle, ScanPlan, ScanProgress, ScanResult, ScanStatus, Session,
-    SkippedPath, SystemEnvironment, TickState, Totals,
+    SkippedPath, SystemEnvironment, TickState, Totals, display_path,
 };
 use eframe::egui;
 
@@ -512,12 +512,13 @@ fn show_build_output_row(
     with_build_output_indentation(ui, depth, |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         let mut ticked = state != TickState::Unticked;
-        let title = format!("{} — {}", candidate.class.label(), candidate.path.display());
+        let title = format!(
+            "{} — {}",
+            candidate.class.label(),
+            display_path(&candidate.path)
+        );
         let checkbox = egui::Checkbox::new(&mut ticked, egui::RichText::new(title).strong());
-        if ui
-            .add_enabled(state != TickState::IncludedByParent, checkbox)
-            .changed()
-        {
+        if ui.add(checkbox).changed() {
             *toggled = Some((candidate.path.clone(), ticked));
         }
     });
@@ -534,7 +535,7 @@ fn show_build_output_details(
     state: TickState,
 ) {
     if state == TickState::IncludedByParent {
-        ui.small("Included with the ticked folder above it.");
+        ui.small("Included with the folder above. Untick to preserve this folder.");
     }
     let label = if candidate.approximate_size {
         "Estimated recoverable size (approximate)"
@@ -593,7 +594,11 @@ fn show_skipped_paths(ui: &mut egui::Ui, skipped_paths: &[SkippedPath]) {
                 .max_height(120.0)
                 .show(ui, |ui| {
                     for skipped in skipped_paths {
-                        ui.label(format!("{} — {}", skipped.path.display(), skipped.reason));
+                        ui.label(format!(
+                            "{} — {}",
+                            display_path(&skipped.path),
+                            skipped.reason
+                        ));
                     }
                 });
         });

@@ -12,7 +12,7 @@ use crate::build_output::{BuildOutputs, RecoveryEstimate};
 pub enum TickState {
     Unticked,
     Ticked,
-    /// Inside a ticked candidate, so it is selected and cannot be unticked.
+    /// Included by a ticked ancestor. It can be unticked to preserve its subtree.
     IncludedByParent,
 }
 
@@ -21,6 +21,7 @@ pub enum TickState {
 pub struct Review {
     found: BuildOutputs,
     ticked: HashSet<PathBuf>,
+    excluded: HashSet<PathBuf>,
 }
 
 impl Review {
@@ -28,6 +29,7 @@ impl Review {
     /// no longer candidates are dropped, so nothing unseen stays selected.
     pub fn update(&mut self, found: BuildOutputs) {
         self.ticked.retain(|path| found.position(path).is_some());
+        self.excluded.retain(|path| found.position(path).is_some());
         self.found = found;
     }
 
@@ -35,34 +37,59 @@ impl Review {
         &self.found
     }
 
-    /// Ticks or unticks a listed candidate. A candidate included by a ticked
-    /// parent cannot be changed.
+    /// Ticks or unticks a listed candidate, including one selected by a parent.
     pub fn set_ticked(&mut self, path: &Path, ticked: bool) {
-        if self.found.position(path).is_none()
-            || self.tick_state(path) == TickState::IncludedByParent
-        {
+        let Some(position) = self.found.position(path) else {
             return;
-        }
+        };
+        let inherited = self.selected_ancestor(position);
         if ticked {
-            self.ticked.insert(path.to_path_buf());
+            if self.tick_state(path) != TickState::Unticked {
+                return;
+            }
+            self.excluded.retain(|other| !other.starts_with(path));
+            if !inherited {
+                self.ticked.insert(path.to_path_buf());
+            }
         } else {
             self.ticked.remove(path);
+            if inherited {
+                // Preserving a subtree also removes any explicit selections inside it.
+                self.ticked.retain(|other| !other.starts_with(path));
+                self.excluded.retain(|other| !other.starts_with(path));
+                self.excluded.insert(path.to_path_buf());
+            } else {
+                self.excluded.remove(path);
+            }
         }
     }
 
     pub fn tick_state(&self, path: &Path) -> TickState {
-        let included = self.found.position(path).is_some_and(|position| {
-            self.found
-                .containing(position)
-                .any(|outer| self.ticked.contains(&self.found[outer].path))
-        });
-        if included {
+        let Some(position) = self.found.position(path) else {
+            return TickState::Unticked;
+        };
+        if self.excluded.contains(path) {
+            TickState::Unticked
+        } else if self.selected_ancestor(position) {
             TickState::IncludedByParent
         } else if self.ticked.contains(path) {
             TickState::Ticked
         } else {
             TickState::Unticked
         }
+    }
+
+    fn selected_ancestor(&self, position: usize) -> bool {
+        for outer in self.found.containing(position) {
+            let path = &self.found[outer].path;
+            if self.excluded.contains(path) {
+                return false;
+            }
+            if self.ticked.contains(path) {
+                return true;
+            }
+        }
+        false
     }
 
     /// What removing the selection would free. Bytes under both a parent and a

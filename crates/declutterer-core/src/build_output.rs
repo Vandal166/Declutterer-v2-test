@@ -98,7 +98,7 @@ pub struct BuildOutputs {
     positions: HashMap<PathBuf, usize>,
     /// Position of each candidate's parent.
     parents: Vec<Option<usize>>,
-    /// The files with a single name inside each candidate, nested ones included.
+    /// Single-named files directly owned by each candidate, excluding nested candidates.
     single_named: Vec<RecoveryEstimate>,
     /// Hard-linked files whose names are all inside candidates.
     hard_linked: Vec<HardLinkedSpace>,
@@ -139,13 +139,12 @@ impl BuildOutputs {
         std::iter::successors(self.parents[position], |&parent| self.parents[parent])
     }
 
-    /// What removing the marked candidates would free. `removed` has one entry
-    /// per candidate and must also mark everything inside a marked candidate.
+    /// What removing the marked candidates would free. Each entry describes the
+    /// selection of that candidate's own contents, including any nested overrides.
     pub(crate) fn recovery(&self, removed: &[bool]) -> RecoveryEstimate {
         let mut total = RecoveryEstimate::default();
         for (position, estimate) in self.single_named.iter().enumerate() {
-            // Inside another removed folder, these files are already counted.
-            if removed[position] && !self.parents[position].is_some_and(|parent| removed[parent]) {
+            if removed[position] {
                 total.add(*estimate);
             }
         }
@@ -162,7 +161,7 @@ impl BuildOutputs {
 struct FoundFolder {
     path: PathBuf,
     class: BuildOutputClass,
-    /// Files with a single name inside it, nested folders included.
+    /// Files with a single name directly inside this candidate's scope.
     single_named: RecoveryEstimate,
 }
 
@@ -303,7 +302,7 @@ impl BuildOutputDiscovery {
                 if file_id.is_none() && link_count.is_some_and(|count| count > 1) {
                     return;
                 }
-                for folder in containing {
+                if let Some(&folder) = containing.first() {
                     self.folders[folder].single_named.add(estimate);
                     self.changed = true;
                 }
@@ -365,11 +364,20 @@ impl BuildOutputDiscovery {
         }
 
         // What removing each folder alone would free.
-        let mut alone: Vec<RecoveryEstimate> = self
-            .folders
-            .iter()
-            .map(|folder| folder.single_named)
-            .collect();
+        // A hidden folder belongs to its listed holder. Keep the direct amounts
+        // separate from the totals used for each row so nested exclusions work.
+        let mut direct = vec![RecoveryEstimate::default(); self.folders.len()];
+        for (index, folder) in self.folders.iter().enumerate() {
+            direct[holder[index]].add(folder.single_named);
+        }
+        let mut alone = vec![RecoveryEstimate::default(); self.folders.len()];
+        for (index, estimate) in direct.iter().enumerate() {
+            if holder[index] == index {
+                for ancestor in std::iter::successors(Some(index), |&inner| above[inner]) {
+                    alone[ancestor].add(*estimate);
+                }
+            }
+        }
         for (names, estimate) in &hard_linked {
             let mut names_inside: HashMap<usize, usize> = HashMap::new();
             for &name in names {
@@ -406,10 +414,7 @@ impl BuildOutputDiscovery {
             .iter()
             .map(|(index, _)| above[*index].map(|outer| position[outer]))
             .collect();
-        let single_named = listed
-            .iter()
-            .map(|(index, _)| self.folders[*index].single_named)
-            .collect();
+        let single_named = listed.iter().map(|(index, _)| direct[*index]).collect();
         let candidates: Vec<_> = listed
             .into_iter()
             .map(|(index, evidence)| BuildOutputCandidate {

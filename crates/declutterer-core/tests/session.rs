@@ -824,7 +824,7 @@ fn a_ticked_parent_includes_its_nested_candidates_and_counts_their_bytes_once() 
         row_bytes(&review, &outer)
     );
 
-    // Ticking an included folder records nothing of its own.
+    // Ticking an already included folder does not change the selection.
     review.set_ticked(&inner, true);
     review.set_ticked(&outer, false);
     assert_eq!(review.tick_state(&inner), TickState::Unticked);
@@ -834,16 +834,54 @@ fn a_ticked_parent_includes_its_nested_candidates_and_counts_their_bytes_once() 
     assert_eq!(review.tick_state(&outer), TickState::Unticked);
     assert_eq!(review.selected_recovery().logical_bytes, 16_384);
 
-    // Under a ticked parent it shows as included and cannot be unticked.
+    // A nested folder can be preserved while the rest of the parent stays selected.
     review.set_ticked(&outer, true);
     review.set_ticked(&inner, false);
+    assert_eq!(review.tick_state(&inner), TickState::Unticked);
+    assert_eq!(review.selected_recovery().logical_bytes, 4_096 + 1);
+
+    review.set_ticked(&inner, true);
     assert_eq!(review.tick_state(&inner), TickState::IncludedByParent);
     assert_eq!(review.selected_recovery().logical_bytes, 4_096 + 1 + 16_384);
+
+    // An independently ticked child remains selected when its parent is unticked.
+    review.set_ticked(&outer, false);
+    review.set_ticked(&inner, true);
+    review.set_ticked(&outer, true);
 
     // Unticking the parent restores what was ticked before.
     review.set_ticked(&outer, false);
     assert_eq!(review.tick_state(&inner), TickState::Ticked);
     assert_eq!(review.selected_recovery().logical_bytes, 16_384);
+}
+
+#[test]
+fn nested_exclusions_and_reselections_respect_hard_link_names() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    write_file(&root.join("target/own.bin"), 4_096);
+    write_file(&root.join("target/bin/kept.bin"), 8_192);
+    write_file(&root.join("target/bin/obj/deep.bin"), 16_384);
+    fs::hard_link(
+        root.join("target/own.bin"),
+        root.join("target/bin/alias.bin"),
+    )
+    .unwrap();
+    let outer = listed(&root.join("target"));
+    let middle = listed(&root.join("target/bin"));
+    let inner = listed(&root.join("target/bin/obj"));
+    let mut review = review_of(root);
+    review.set_ticked(&outer, true);
+    review.set_ticked(&middle, false);
+    assert_eq!(review.tick_state(&inner), TickState::Unticked);
+    assert_eq!(review.selected_recovery().logical_bytes, 0);
+    review.set_ticked(&inner, true);
+    assert_eq!(review.selected_recovery().logical_bytes, 16_384);
+    review.set_ticked(&middle, true);
+    assert_eq!(
+        review.selected_recovery().logical_bytes,
+        4_096 + 8_192 + 16_384
+    );
 }
 
 #[test]

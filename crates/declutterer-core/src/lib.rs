@@ -16,7 +16,7 @@ pub use environment::{
     DriveInfo, DriveSpace, Environment, ProtectedLocations, SystemEnvironment, VolumeKind,
 };
 pub use review::{Review, TickState};
-pub use root::{FolderListing, Refusal, ScanPlan};
+pub use root::{FolderListing, Refusal, ScanPlan, display_path};
 pub use scan::{
     ScanControl, ScanEvent, ScanHandle, ScanPhase, ScanProgress, ScanResult, ScanStatus,
     SkipReason, SkippedPath, Totals,
