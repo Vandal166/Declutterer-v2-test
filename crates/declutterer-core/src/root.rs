@@ -18,7 +18,7 @@ pub fn display_path(path: &Path) -> Cow<'_, str> {
 use crate::{Environment, VolumeKind};
 
 /// A folder that passed the checks. Nothing has been scanned yet.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ScanPlan {
     /// Fully resolved. On Windows it keeps the `\\?\` form, so that long names,
     /// and names ending in a dot or space, are read exactly.

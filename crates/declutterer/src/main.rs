@@ -11,9 +11,11 @@ use std::{
 };
 
 use declutterer_core::{
-    BuildOutputCandidate, BuildOutputEvidence, DriveInfo, DriveSpace, FolderListing, Refusal,
-    Review, ScanEvent, ScanHandle, ScanPlan, ScanProgress, ScanResult, ScanStatus, Session,
-    SkippedPath, SystemEnvironment, TickState, Totals, display_path,
+    BuildOutputCandidate, BuildOutputEvidence, DriveInfo, DriveSpace, ElevationAvailability,
+    FolderListing, Refusal, Review, ScanEvent, ScanHandle, ScanPlan, ScanProgress, ScanResult,
+    ScanStatus, Session, SkippedPath, SystemEnvironment, TickState, Totals,
+    administrator_elevation_availability, administrator_rescan_root, display_path,
+    request_administrator_rescan,
 };
 use eframe::egui;
 
@@ -37,6 +39,7 @@ struct App {
     drives: Vec<DriveInfo>,
     typed: String,
     stage: Stage,
+    elevation: ElevationAvailability,
 }
 
 enum Stage {
@@ -45,6 +48,7 @@ enum Stage {
     /// Browsing one checked local folder inside the app.
     Browsing(FolderListing),
     Refused(Refusal),
+    StartupError(String),
     /// The summary is on screen and nothing has been scanned.
     Summary(ScanPlan),
     Scanning {
@@ -62,7 +66,21 @@ enum Stage {
         review: Review,
         /// Read again when the scan finished.
         space: Option<DriveSpace>,
+        rescan_error: Option<String>,
     },
+}
+
+impl Stage {
+    fn scanning(session: &Session<SystemEnvironment>, plan: ScanPlan) -> Self {
+        Self::Scanning {
+            scan: session.start(&plan),
+            space: session.volume_space(&plan),
+            plan,
+            progress: ScanProgress::default(),
+            cancel_requested: false,
+            review: Review::default(),
+        }
+    }
 }
 
 enum NavigationAction {
@@ -77,11 +95,24 @@ impl App {
     fn new() -> Self {
         let session = Session::new(SystemEnvironment);
         let drives = session.drives();
+        let mut typed = String::new();
+        let stage = match administrator_rescan_root() {
+            Ok(Some(root)) => match session.prepare_path(&root) {
+                Ok(plan) => {
+                    typed = plan.folder().to_string_lossy().into_owned();
+                    Stage::scanning(&session, plan)
+                }
+                Err(refusal) => Stage::Refused(refusal),
+            },
+            Ok(None) => Stage::Choosing,
+            Err(error) => Stage::StartupError(error.to_string()),
+        };
         Self {
             session,
             drives,
-            typed: String::new(),
-            stage: Stage::Choosing,
+            typed,
+            stage,
+            elevation: administrator_elevation_availability(),
         }
     }
 
@@ -118,6 +149,7 @@ impl App {
                 plan,
                 result,
                 review,
+                rescan_error: None,
             };
         }
     }
@@ -154,6 +186,9 @@ impl App {
             Stage::Browsing(listing) => navigation = show_folder_browser(ui, listing),
             Stage::Refused(refusal) => {
                 ui.colored_label(ui.visuals().error_fg_color, refusal.to_string());
+            }
+            Stage::StartupError(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
             }
             Stage::Summary(plan) => {
                 ui.strong("Before you scan");
@@ -193,8 +228,21 @@ impl App {
                 result,
                 review,
                 space,
+                rescan_error,
             } => {
                 ui.strong(format!("Finished scanning {}", plan.folder().display()));
+                if result.offers_administrator_rescan(self.elevation) {
+                    ui.label("Some paths were inaccessible. An administrator scan may read more.");
+                    if ui.button("Rescan as administrator").clicked() {
+                        match request_administrator_rescan(plan) {
+                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(error) => *rescan_error = Some(error.to_string()),
+                        }
+                    }
+                }
+                if let Some(error) = rescan_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                }
                 let status = Some(result.status);
                 show_overview(ui, status, result.progress.skipped, review, *space);
                 show_scrolling_results(ui, |ui| {
@@ -237,14 +285,7 @@ impl App {
             }
             NavigationAction::StartScan => {
                 if let Stage::Summary(plan) = std::mem::replace(&mut self.stage, Stage::Choosing) {
-                    self.stage = Stage::Scanning {
-                        scan: self.session.start(&plan),
-                        space: self.session.volume_space(&plan),
-                        plan,
-                        progress: ScanProgress::default(),
-                        cancel_requested: false,
-                        review: Review::default(),
-                    };
+                    self.stage = Stage::scanning(&self.session, plan);
                 }
             }
         }

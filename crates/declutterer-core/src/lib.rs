@@ -3,6 +3,7 @@
 use std::path::Path;
 
 mod build_output;
+mod elevation;
 mod environment;
 mod review;
 mod root;
@@ -11,6 +12,10 @@ mod walker;
 
 pub use build_output::{
     BuildOutputCandidate, BuildOutputClass, BuildOutputEvidence, BuildOutputs, RecoveryEstimate,
+};
+pub use elevation::{
+    ElevationAvailability, administrator_elevation_availability, administrator_rescan_root,
+    request_administrator_rescan,
 };
 pub use environment::{
     DriveInfo, DriveSpace, Environment, ProtectedLocations, SystemEnvironment, VolumeKind,
