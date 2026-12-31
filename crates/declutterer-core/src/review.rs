@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::build_output::{BuildOutputs, RecoveryEstimate};
+use crate::build_output::{BuildOutputPreselection, BuildOutputs, RecoveryEstimate};
 
 /// Whether a candidate is part of the selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +24,9 @@ pub struct Review {
     excluded: HashSet<PathBuf>,
     /// Rows the user explicitly preserved, even if later evidence hides them.
     preserved_rows: HashSet<PathBuf>,
+    /// Paths explicitly touched by the user, including unticked rows.
+    touched: HashSet<PathBuf>,
+    automatic: HashSet<PathBuf>,
 }
 
 impl Review {
@@ -35,7 +38,40 @@ impl Review {
         self.excluded.retain(|path| found.position(path).is_some());
         self.preserved_rows
             .retain(|path| found.position(path).is_some());
+        self.automatic.retain(|path| {
+            let eligible = found.position(path).is_some_and(|index| {
+                found[index].preselection == BuildOutputPreselection::Eligible
+            });
+            if !eligible {
+                self.ticked.remove(path);
+            }
+            eligible
+        });
         self.found = found;
+        self.preselect();
+    }
+
+    fn preselect(&mut self) {
+        // Prefer an eligible outer folder over separately ticking its children.
+        let mut eligible: Vec<_> = self
+            .found
+            .iter()
+            .filter(|candidate| candidate.preselection == BuildOutputPreselection::Eligible)
+            .map(|candidate| candidate.path.clone())
+            .collect();
+        eligible.sort_by_key(|path| path.components().count());
+        for path in eligible {
+            if self
+                .touched
+                .iter()
+                .any(|touched| touched.starts_with(&path) || path.starts_with(touched))
+                || self.tick_state(&path) != TickState::Unticked
+            {
+                continue;
+            }
+            self.ticked.insert(path.clone());
+            self.automatic.insert(path);
+        }
     }
 
     pub fn candidates(&self) -> &BuildOutputs {
@@ -47,6 +83,8 @@ impl Review {
         let Some(position) = self.found.position(path) else {
             return;
         };
+        self.touched.insert(path.to_path_buf());
+        self.automatic.remove(path);
         let inherited = self.selected_ancestor(position);
         if ticked {
             if self.tick_state(path) != TickState::Unticked {

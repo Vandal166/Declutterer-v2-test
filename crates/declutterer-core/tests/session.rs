@@ -32,6 +32,10 @@ impl Environment for FakeEnvironment {
             VolumeKind::Fixed
         }
     }
+
+    fn user_profile(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("test-profile"))
+    }
 }
 
 struct DrivesEnvironment {
@@ -41,6 +45,7 @@ struct DrivesEnvironment {
 #[derive(Clone, Default)]
 struct ProtectedEnvironment {
     locations: ProtectedLocations,
+    profile: Option<PathBuf>,
 }
 
 impl Environment for ProtectedEnvironment {
@@ -50,6 +55,12 @@ impl Environment for ProtectedEnvironment {
 
     fn protected_locations(&self) -> ProtectedLocations {
         self.locations.clone()
+    }
+
+    fn user_profile(&self) -> Option<PathBuf> {
+        self.profile
+            .clone()
+            .or_else(|| FakeEnvironment.user_profile())
     }
 }
 
@@ -677,6 +688,7 @@ fn protected_build_outputs_are_suppressed_except_for_an_exact_root_opt_in() {
             ],
             locked_roots: vec![fs::canonicalize(&locked_root).unwrap()],
         },
+        ..Default::default()
     };
 
     let broad_events = scan_with_environment(root, environment.clone());
@@ -803,6 +815,177 @@ fn ticking_a_candidate_selects_its_estimate_and_unticking_clears_it() {
 }
 
 #[test]
+fn only_build_output_with_matching_project_files_starts_ticked() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    write_file(&root.join("rust/Cargo.toml"), 1);
+    write_file(&root.join("rust/target/output"), 10);
+    write_file(&root.join("ordinary/target/file"), 10);
+    let review = review_of(root);
+
+    assert_eq!(
+        review.tick_state(&listed(&root.join("rust/target"))),
+        TickState::Ticked
+    );
+    assert_eq!(
+        review.tick_state(&listed(&root.join("ordinary/target"))),
+        TickState::Unticked
+    );
+}
+
+#[test]
+fn every_matching_project_file_preselects_its_build_output() {
+    for (folder, marker) in [
+        ("target", "Cargo.toml"),
+        ("bin", "app.csproj"),
+        ("obj", "app.csproj"),
+        ("bin", "app.fsproj"),
+        ("obj", "app.fsproj"),
+        ("bin", "app.vbproj"),
+        ("obj", "app.vbproj"),
+        ("node_modules", "package.json"),
+        (".venv", "pyproject.toml"),
+        (".venv", "requirements.txt"),
+    ] {
+        let fixture = TempDir::new().unwrap();
+        write_file(&fixture.path().join(marker), 1);
+        write_file(&fixture.path().join(folder).join("output"), 10);
+        let review = review_of(fixture.path());
+        assert_eq!(
+            review.tick_state(&listed(&fixture.path().join(folder))),
+            TickState::Ticked,
+            "{folder} beside {marker}"
+        );
+    }
+}
+
+#[test]
+fn databases_anywhere_in_a_build_folder_prevent_preselection() {
+    for extension in ["db", "sqlite", "sqlite3", "mdf", "DB"] {
+        let fixture = TempDir::new().unwrap();
+        write_file(&fixture.path().join("Cargo.toml"), 1);
+        write_file(
+            &fixture
+                .path()
+                .join(format!("target/deep/data/file.{extension}")),
+            10,
+        );
+        let review = review_of(fixture.path());
+        assert_eq!(
+            review.tick_state(&listed(&fixture.path().join("target"))),
+            TickState::Unticked,
+            "{extension}"
+        );
+    }
+    let fixture = TempDir::new().unwrap();
+    write_file(&fixture.path().join("Cargo.toml"), 1);
+    write_file(&fixture.path().join("target/deep/.db"), 10);
+    assert_eq!(
+        review_of(fixture.path()).tick_state(&listed(&fixture.path().join("target"))),
+        TickState::Unticked
+    );
+}
+
+#[test]
+fn profile_appdata_and_direct_dot_folders_stay_unticked() {
+    let fixture = TempDir::new().unwrap();
+    let profile = fixture.path().join("profile");
+    for location in [
+        "AppData/Local/project",
+        ".tools/project",
+        "projects/.nested",
+        "AppData-other/project",
+    ] {
+        write_file(&profile.join(location).join("Cargo.toml"), 1);
+        write_file(&profile.join(location).join("target/output"), 10);
+    }
+    let environment = ProtectedEnvironment {
+        profile: Some(fs::canonicalize(&profile).unwrap()),
+        ..Default::default()
+    };
+    let events = scan_with_environment(fixture.path(), environment);
+    let mut review = Review::default();
+    review.update(final_result(&events).build_outputs.clone());
+    for location in ["AppData/Local/project", ".tools/project"] {
+        assert_eq!(
+            review.tick_state(&listed(&profile.join(location).join("target"))),
+            TickState::Unticked,
+            "{location}"
+        );
+    }
+    for location in ["projects/.nested", "AppData-other/project"] {
+        assert_eq!(
+            review.tick_state(&listed(&profile.join(location).join("target"))),
+            TickState::Ticked,
+            "{location}"
+        );
+    }
+}
+
+#[test]
+fn a_build_folder_containing_the_profile_stays_unticked() {
+    let fixture = TempDir::new().unwrap();
+    let target = fixture.path().join("target");
+    let profile = target.join("profile");
+    write_file(&fixture.path().join("Cargo.toml"), 1);
+    write_file(&profile.join("personal"), 10);
+    let environment = ProtectedEnvironment {
+        profile: Some(fs::canonicalize(&profile).unwrap()),
+        ..Default::default()
+    };
+    let events = scan_with_environment(fixture.path(), environment);
+    let mut review = Review::default();
+    review.update(final_result(&events).build_outputs.clone());
+    assert_eq!(review.tick_state(&listed(&target)), TickState::Unticked);
+}
+
+#[test]
+fn an_opted_in_protected_location_stays_unticked() {
+    let fixture = TempDir::new().unwrap();
+    let protected = fixture.path().join("installed");
+    write_file(&protected.join("Cargo.toml"), 1);
+    write_file(&protected.join("target/output"), 10);
+    let environment = ProtectedEnvironment {
+        locations: ProtectedLocations {
+            roots: vec![fs::canonicalize(&protected).unwrap()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let events = scan_with_environment(&protected, environment);
+    let mut review = Review::default();
+    review.update(final_result(&events).build_outputs.clone());
+    assert_eq!(
+        review.tick_state(&listed(&protected.join("target"))),
+        TickState::Unticked
+    );
+}
+
+#[test]
+fn an_unknown_profile_prevents_preselection() {
+    let fixture = TempDir::new().unwrap();
+    write_file(&fixture.path().join("Cargo.toml"), 1);
+    write_file(&fixture.path().join("target/output"), 10);
+    let events = scan_with_environment(fixture.path(), DrivesEnvironment { roots: Vec::new() });
+    let mut review = Review::default();
+    review.update(final_result(&events).build_outputs.clone());
+    assert_eq!(
+        review.tick_state(&listed(&fixture.path().join("target"))),
+        TickState::Unticked
+    );
+}
+
+#[test]
+fn a_build_output_scan_root_starts_unticked_even_with_a_project_file() {
+    let fixture = TempDir::new().unwrap();
+    write_file(&fixture.path().join("Cargo.toml"), 1);
+    let target = fixture.path().join("target");
+    write_file(&target.join("output"), 10);
+    let review = review_of(&target);
+    assert_eq!(review.tick_state(&listed(&target)), TickState::Unticked);
+}
+
+#[test]
 fn a_ticked_parent_includes_its_nested_candidates_and_counts_their_bytes_once() {
     // A name-only `target` is still searched, so the folder inside it is listed too.
     let fixture = TempDir::new().unwrap();
@@ -815,6 +998,10 @@ fn a_ticked_parent_includes_its_nested_candidates_and_counts_their_bytes_once() 
     let outer = listed(&fixture.path().join("target"));
     let inner = listed(&fixture.path().join("target/app/node_modules"));
     let mut review = review_of(fixture.path());
+
+    // The project-aware child starts ticked. Begin this selection exercise
+    // with it preserved so the parent and child can be tested independently.
+    review.set_ticked(&inner, false);
 
     review.set_ticked(&outer, true);
     assert_eq!(review.tick_state(&inner), TickState::IncludedByParent);

@@ -11,7 +11,8 @@ mod scan;
 mod walker;
 
 pub use build_output::{
-    BuildOutputCandidate, BuildOutputClass, BuildOutputEvidence, BuildOutputs, RecoveryEstimate,
+    BuildOutputCandidate, BuildOutputClass, BuildOutputEvidence, BuildOutputPreselection,
+    BuildOutputs, RecoveryEstimate,
 };
 pub use elevation::{
     ElevationAvailability, administrator_elevation_availability, administrator_rescan_root,
@@ -90,6 +91,7 @@ impl<E: Environment> Session<E> {
             plan.root.clone(),
             control,
             self.environment.protected_locations(),
+            self.environment.user_profile(),
         )
     }
 }

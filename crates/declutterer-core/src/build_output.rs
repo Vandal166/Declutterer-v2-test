@@ -38,6 +38,20 @@ pub enum BuildOutputEvidence {
     NameOnly,
 }
 
+/// Why a build-output folder can or cannot start ticked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildOutputPreselection {
+    Eligible,
+    ScanRoot,
+    NameOnly,
+    ProfileLocation,
+    UnknownProfile,
+    ProtectedLocation,
+    ContainsDatabase,
+    /// The scan has not finished reading the folder, or could not read it fully.
+    Incomplete,
+}
+
 /// A build-output directory found during a scan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BuildOutputCandidate {
@@ -52,6 +66,7 @@ pub struct BuildOutputCandidate {
     /// True if any included file has a logical size different from its allocated size.
     pub logical_size_differs: bool,
     pub evidence: BuildOutputEvidence,
+    pub preselection: BuildOutputPreselection,
     /// Nearest containing build-output candidate, when this is nested.
     pub parent: Option<PathBuf>,
 }
@@ -231,6 +246,7 @@ struct FoundFolder {
     class: BuildOutputClass,
     /// Files with a single name directly inside this candidate's scope.
     single_named: RecoveryEstimate,
+    contains_database: bool,
 }
 
 struct HardLinkedFile {
@@ -286,6 +302,9 @@ fn keep_smallest(slot: &mut Option<PathBuf>, path: &Path) {
 pub(crate) struct BuildOutputDiscovery {
     root: PathBuf,
     protected_locations: ProtectedLocations,
+    user_profile: Option<PathBuf>,
+    /// None while walking or after cancellation, otherwise the paths not read.
+    unread_paths: Option<Vec<PathBuf>>,
     /// The project file beside the scan root, which the walk never visits.
     root_project_file: Option<PathBuf>,
     folders: Vec<FoundFolder>,
@@ -305,13 +324,19 @@ enum RowOrder {
 }
 
 impl BuildOutputDiscovery {
-    pub(crate) fn new(root: &Path, protected_locations: ProtectedLocations) -> Self {
+    pub(crate) fn new(
+        root: &Path,
+        protected_locations: ProtectedLocations,
+        user_profile: Option<PathBuf>,
+    ) -> Self {
         let root_project_file = class_for_path(root)
             .zip(root.parent())
             .and_then(|(class, parent)| matching_project_file_in_parent(parent, class));
         Self {
             root: root.to_path_buf(),
             protected_locations,
+            user_profile,
+            unread_paths: None,
             root_project_file,
             folders: Vec::new(),
             folder_indices: HashMap::new(),
@@ -348,6 +373,11 @@ impl BuildOutputDiscovery {
         }
 
         let containing = self.folders_containing(&path);
+        if is_database(&path) {
+            for &folder in &containing {
+                self.folders[folder].contains_database = true;
+            }
+        }
         let estimate = RecoveryEstimate::of_file(logical_size, allocated_size);
         match (file_id, hard_link_count) {
             (Some(_), None) => {}
@@ -384,7 +414,10 @@ impl BuildOutputDiscovery {
     }
 
     /// The finished candidate list, largest estimate first.
-    pub(crate) fn finish(self) -> BuildOutputs {
+    pub(crate) fn finish(mut self, cancelled: bool, unread_paths: &[PathBuf]) -> BuildOutputs {
+        if !cancelled {
+            self.unread_paths = Some(unread_paths.to_vec());
+        }
         self.snapshot(RowOrder::LargestFirst)
     }
 
@@ -503,6 +536,7 @@ impl BuildOutputDiscovery {
                 logical_bytes: alone[index].logical_bytes,
                 approximate_size: alone[index].approximate_size,
                 logical_size_differs: alone[index].logical_size_differs,
+                preselection: self.preselection(&self.folders[index], &evidence),
                 evidence,
                 parent: above[index].map(|outer| self.folders[outer].path.clone()),
             })
@@ -544,6 +578,54 @@ impl BuildOutputDiscovery {
             })
     }
 
+    fn preselection(
+        &self,
+        folder: &FoundFolder,
+        evidence: &BuildOutputEvidence,
+    ) -> BuildOutputPreselection {
+        use BuildOutputPreselection as Preselection;
+        let path = &folder.path;
+        if path == &self.root {
+            return Preselection::ScanRoot;
+        }
+        if matches!(evidence, BuildOutputEvidence::NameOnly) {
+            return Preselection::NameOnly;
+        }
+        if self
+            .protected_locations
+            .roots
+            .iter()
+            .chain(&self.protected_locations.locked_roots)
+            .any(|root| path_is_within(path, root) || path_is_within(root, path))
+        {
+            return Preselection::ProtectedLocation;
+        }
+        let Some(profile) = &self.user_profile else {
+            return Preselection::UnknownProfile;
+        };
+        let in_profile_location = path_is_within(profile, path)
+            || relative_first_component(path, profile).is_some_and(|first| {
+                let name = first.to_string_lossy();
+                name.eq_ignore_ascii_case("AppData") || name.starts_with('.')
+            });
+        if in_profile_location {
+            return Preselection::ProfileLocation;
+        }
+        if folder.contains_database {
+            return Preselection::ContainsDatabase;
+        }
+        let Some(unread_paths) = &self.unread_paths else {
+            return Preselection::Incomplete;
+        };
+        if unread_paths
+            .iter()
+            .any(|unread| path_is_within(unread, path) || path_is_within(path, unread))
+        {
+            return Preselection::Incomplete;
+        }
+        Preselection::Eligible
+    }
+
     fn can_surface(&self, candidate: &Path) -> bool {
         if self
             .protected_locations
@@ -568,6 +650,7 @@ impl BuildOutputDiscovery {
             path: path.to_path_buf(),
             class,
             single_named: RecoveryEstimate::default(),
+            contains_database: false,
         });
         self.folder_indices.insert(path.to_path_buf(), index);
         index
@@ -602,6 +685,44 @@ fn is_project_file(path: &Path) -> bool {
     ]
     .into_iter()
     .any(|class| matches_project_file(class, path))
+}
+
+fn is_database(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    [".db", ".sqlite", ".sqlite3", ".mdf"]
+        .iter()
+        .any(|expected| {
+            name.get(name.len().saturating_sub(expected.len())..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(expected))
+        })
+}
+
+// Paths come from the same canonical scan scope. Windows names are
+// case-insensitive, including the profile and environment paths.
+fn relative_first_component<'a>(path: &'a Path, root: &Path) -> Option<&'a std::ffi::OsStr> {
+    let mut parts = path.components();
+    for root_part in root.components() {
+        let part = parts.next()?;
+        if !part
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&root_part.as_os_str().to_string_lossy())
+        {
+            return None;
+        }
+    }
+    parts.next().map(|part| part.as_os_str())
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let mut parts = path.components();
+    root.components().all(|root_part| {
+        parts.next().is_some_and(|part| {
+            part.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&root_part.as_os_str().to_string_lossy())
+        })
+    })
 }
 
 fn class_for_path(path: &Path) -> Option<BuildOutputClass> {
@@ -661,11 +782,70 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn late_preselection_keeps_a_manually_unticked_candidate_unticked() {
+        let root = Path::new("root");
+        let target = root.join("target");
+        let mut discovery =
+            BuildOutputDiscovery::new(root, ProtectedLocations::default(), Some("profile".into()));
+        discovery.visit_file(root.join("Cargo.toml"), 1, Some(1), None, None);
+        discovery.visit_file(target.join("output"), 10, Some(10), None, None);
+        let mut review = Review::default();
+        review.update(discovery.list_if_changed().unwrap());
+        assert_eq!(review.tick_state(&target), TickState::Unticked);
+        review.set_ticked(&target, true);
+        review.set_ticked(&target, false);
+
+        review.update(discovery.finish(false, &[]));
+        assert_eq!(review.tick_state(&target), TickState::Unticked);
+    }
+
+    #[test]
+    fn late_preselection_cannot_override_a_manually_unticked_child() {
+        let root = Path::new("root");
+        let parent = root.join("target");
+        let child = parent.join("node_modules");
+        let mut discovery =
+            BuildOutputDiscovery::new(root, ProtectedLocations::default(), Some("profile".into()));
+        discovery.visit_file(child.join("output"), 10, Some(10), None, None);
+        discovery.visit_file(parent.join("package.json"), 1, Some(1), None, None);
+        let mut review = Review::default();
+        review.update(discovery.list_if_changed().unwrap());
+        assert_eq!(review.tick_state(&child), TickState::Unticked);
+        review.set_ticked(&child, true);
+        review.set_ticked(&child, false);
+
+        discovery.visit_file(root.join("Cargo.toml"), 1, Some(1), None, None);
+        review.update(discovery.finish(false, &[]));
+        assert_eq!(review.tick_state(&parent), TickState::Unticked);
+        assert_eq!(review.selected_recovery().logical_bytes, 0);
+    }
+
+    #[test]
+    fn late_preselection_cannot_change_anything_inside_a_manually_unticked_parent() {
+        let root = Path::new("root");
+        let parent = root.join("target");
+        let child = parent.join("node_modules");
+        let mut discovery =
+            BuildOutputDiscovery::new(root, ProtectedLocations::default(), Some("profile".into()));
+        discovery.visit_file(child.join("output"), 10, Some(10), None, None);
+        discovery.visit_file(parent.join("package.json"), 1, Some(1), None, None);
+        let mut review = Review::default();
+        review.update(discovery.list_if_changed().unwrap());
+        review.set_ticked(&parent, true);
+        review.set_ticked(&parent, false);
+
+        review.update(discovery.finish(false, &[]));
+        assert_eq!(review.tick_state(&parent), TickState::Unticked);
+        assert_eq!(review.tick_state(&child), TickState::Unticked);
+    }
+
+    #[test]
     fn late_project_evidence_keeps_a_preserved_child_available() {
         let root = Path::new("root");
         let parent = root.join("target");
         let child = parent.join("bin");
-        let mut discovery = BuildOutputDiscovery::new(root, ProtectedLocations::default());
+        let mut discovery =
+            BuildOutputDiscovery::new(root, ProtectedLocations::default(), Some("profile".into()));
         discovery.visit_file(parent.join("own"), 10, Some(10), None, None);
         discovery.visit_file(child.join("kept"), 20, Some(20), None, None);
         discovery.visit_file(parent.join("shared"), 5, Some(5), Some((1, 2)), Some(2));
@@ -683,7 +863,7 @@ mod tests {
         assert_eq!(review.candidates().len(), 2);
         assert_eq!(review.tick_state(&child), TickState::Unticked);
         assert_eq!(review.selected_recovery().logical_bytes, 10);
-        let finished = discovery.finish();
+        let finished = discovery.finish(false, &[]);
         review.update(finished.clone());
         assert_eq!(review.tick_state(&child), TickState::Unticked);
         assert_eq!(review.selected_recovery().logical_bytes, 10);
