@@ -1,13 +1,14 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
+    ops::Deref,
     path::{Path, PathBuf},
 };
 
 use crate::environment::ProtectedLocations;
 
 /// A recognized generated-project folder name.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum BuildOutputClass {
     Target,
     Bin,
@@ -55,43 +56,121 @@ pub struct BuildOutputCandidate {
     pub parent: Option<PathBuf>,
 }
 
-#[derive(Default)]
-struct CandidateEstimate {
-    recoverable_bytes: u64,
-    logical_bytes: u64,
-    approximate_size: bool,
-    logical_size_differs: bool,
+/// An estimate of the space that removing some files would free.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RecoveryEstimate {
+    /// Allocated bytes, using logical size where allocated size was unavailable.
+    pub estimated_recoverable_bytes: u64,
+    /// Logical bytes of the files included in the estimate.
+    pub logical_bytes: u64,
+    /// True if the estimate used logical size because allocated size was unavailable.
+    pub approximate_size: bool,
+    /// True if any included file has a logical size different from its allocated size.
+    pub logical_size_differs: bool,
 }
 
-impl CandidateEstimate {
-    fn add_file(&mut self, logical_size: u64, allocated_size: Option<u64>) {
-        match allocated_size {
-            Some(allocated) => {
-                self.recoverable_bytes = self.recoverable_bytes.saturating_add(allocated);
-                self.logical_size_differs |= allocated != logical_size;
-            }
-            None => {
-                self.recoverable_bytes = self.recoverable_bytes.saturating_add(logical_size);
-                self.approximate_size = true;
-            }
+impl RecoveryEstimate {
+    fn of_file(logical_size: u64, allocated_size: Option<u64>) -> Self {
+        Self {
+            estimated_recoverable_bytes: allocated_size.unwrap_or(logical_size),
+            logical_bytes: logical_size,
+            approximate_size: allocated_size.is_none(),
+            logical_size_differs: allocated_size.is_some_and(|allocated| allocated != logical_size),
         }
-        self.logical_bytes = self.logical_bytes.saturating_add(logical_size);
+    }
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.estimated_recoverable_bytes = self
+            .estimated_recoverable_bytes
+            .saturating_add(other.estimated_recoverable_bytes);
+        self.logical_bytes = self.logical_bytes.saturating_add(other.logical_bytes);
+        self.approximate_size |= other.approximate_size;
+        self.logical_size_differs |= other.logical_size_differs;
     }
 }
 
-struct PendingCandidate {
+/// The build-output folders found by a scan, with what is needed to estimate
+/// what removing any set of them would free.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BuildOutputs {
+    candidates: Vec<BuildOutputCandidate>,
+    /// Position of each candidate in `candidates`.
+    positions: HashMap<PathBuf, usize>,
+    /// Position of each candidate's parent.
+    parents: Vec<Option<usize>>,
+    /// The files with a single name inside each candidate, nested ones included.
+    single_named: Vec<RecoveryEstimate>,
+    /// Hard-linked files whose names are all inside candidates.
+    hard_linked: Vec<HardLinkedSpace>,
+}
+
+/// Hard-linked files that have their names in the same candidates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HardLinkedSpace {
+    /// For each name, the position of the innermost candidate holding it.
+    names: Vec<usize>,
+    estimate: RecoveryEstimate,
+}
+
+impl Deref for BuildOutputs {
+    type Target = [BuildOutputCandidate];
+
+    fn deref(&self) -> &Self::Target {
+        &self.candidates
+    }
+}
+
+impl BuildOutputs {
+    /// How many candidates there are of each class, nested ones included.
+    pub fn counts_by_class(&self) -> BTreeMap<BuildOutputClass, usize> {
+        let mut counts = BTreeMap::new();
+        for candidate in &self.candidates {
+            *counts.entry(candidate.class).or_default() += 1;
+        }
+        counts
+    }
+
+    pub(crate) fn position(&self, path: &Path) -> Option<usize> {
+        self.positions.get(path).copied()
+    }
+
+    /// Positions of the candidates containing the one at `position`, nearest first.
+    pub(crate) fn containing(&self, position: usize) -> impl Iterator<Item = usize> {
+        std::iter::successors(self.parents[position], |&parent| self.parents[parent])
+    }
+
+    /// What removing the marked candidates would free. `removed` has one entry
+    /// per candidate and must also mark everything inside a marked candidate.
+    pub(crate) fn recovery(&self, removed: &[bool]) -> RecoveryEstimate {
+        let mut total = RecoveryEstimate::default();
+        for (position, estimate) in self.single_named.iter().enumerate() {
+            // Inside another removed folder, these files are already counted.
+            if removed[position] && !self.parents[position].is_some_and(|parent| removed[parent]) {
+                total.add(*estimate);
+            }
+        }
+        for space in &self.hard_linked {
+            if space.names.iter().all(|&position| removed[position]) {
+                total.add(space.estimate);
+            }
+        }
+        total
+    }
+}
+
+/// A folder with a build-output name, outside protected locations.
+struct FoundFolder {
     path: PathBuf,
     class: BuildOutputClass,
-    evidence: BuildOutputEvidence,
-    parent: Option<PathBuf>,
-    estimate: CandidateEstimate,
+    /// Files with a single name inside it, nested folders included.
+    single_named: RecoveryEstimate,
 }
 
 struct HardLinkedFile {
-    logical_size: u64,
-    allocated_size: Option<u64>,
+    estimate: RecoveryEstimate,
     hard_link_count: u64,
-    aliases_by_candidate: HashMap<PathBuf, u64>,
+    /// For each name inside a found folder, the innermost one holding it.
+    names: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -140,27 +219,46 @@ fn keep_smallest(slot: &mut Option<PathBuf>, path: &Path) {
 pub(crate) struct BuildOutputDiscovery {
     root: PathBuf,
     protected_locations: ProtectedLocations,
-    possible: HashMap<PathBuf, BuildOutputClass>,
-    estimates: HashMap<PathBuf, CandidateEstimate>,
+    /// The project file beside the scan root, which the walk never visits.
+    root_project_file: Option<PathBuf>,
+    folders: Vec<FoundFolder>,
+    folder_indices: HashMap<PathBuf, usize>,
     project_files: HashMap<PathBuf, ProjectFiles>,
     hard_linked_files: HashMap<(u64, u64), HardLinkedFile>,
+    /// Whether the candidates have changed since they were last listed.
+    changed: bool,
+}
+
+/// The order of a candidate list.
+#[derive(Clone, Copy)]
+enum RowOrder {
+    /// The order the walk found them in, so that rows stay put while it runs.
+    AsFound,
+    LargestFirst,
 }
 
 impl BuildOutputDiscovery {
     pub(crate) fn new(root: &Path, protected_locations: ProtectedLocations) -> Self {
+        let root_project_file = class_for_path(root)
+            .zip(root.parent())
+            .and_then(|(class, parent)| matching_project_file_in_parent(parent, class));
         Self {
             root: root.to_path_buf(),
             protected_locations,
-            possible: HashMap::new(),
-            estimates: HashMap::new(),
+            root_project_file,
+            folders: Vec::new(),
+            folder_indices: HashMap::new(),
             project_files: HashMap::new(),
             hard_linked_files: HashMap::new(),
+            changed: false,
         }
     }
 
     pub(crate) fn visit_folder(&mut self, path: PathBuf) {
-        if let Some(class) = class_for_path(&path) {
-            self.possible.insert(path, class);
+        if let Some(class) = class_for_path(&path)
+            && self.can_surface(&path)
+        {
+            self.folder_index(&path, class);
         }
     }
 
@@ -178,10 +276,12 @@ impl BuildOutputDiscovery {
                     .entry(parent.to_path_buf())
                     .or_default()
                     .record(path.clone());
+                self.changed = true;
             }
         }
 
-        let candidate_ancestors = self.candidate_ancestors(&path);
+        let containing = self.folders_containing(&path);
+        let estimate = RecoveryEstimate::of_file(logical_size, allocated_size);
         match (file_id, hard_link_count) {
             (Some(_), None) => {}
             (Some(file_id), Some(link_count)) if link_count > 1 => {
@@ -189,129 +289,174 @@ impl BuildOutputDiscovery {
                     self.hard_linked_files
                         .entry(file_id)
                         .or_insert_with(|| HardLinkedFile {
-                            logical_size,
-                            allocated_size,
+                            estimate,
                             hard_link_count: link_count,
-                            aliases_by_candidate: HashMap::new(),
+                            names: Vec::new(),
                         });
                 file.hard_link_count = file.hard_link_count.max(link_count);
-                for candidate in candidate_ancestors {
-                    *file.aliases_by_candidate.entry(candidate).or_default() += 1;
+                if let Some(&folder) = containing.first() {
+                    file.names.push(folder);
+                    self.changed = true;
                 }
             }
             (file_id, link_count) => {
                 if file_id.is_none() && link_count.is_some_and(|count| count > 1) {
                     return;
                 }
-                for candidate in candidate_ancestors {
-                    if self.can_surface(&candidate) {
-                        self.estimates
-                            .entry(candidate)
-                            .or_default()
-                            .add_file(logical_size, allocated_size);
-                    }
+                for folder in containing {
+                    self.folders[folder].single_named.add(estimate);
+                    self.changed = true;
                 }
             }
         }
     }
 
-    pub(crate) fn finish(mut self) -> Vec<BuildOutputCandidate> {
-        for file in std::mem::take(&mut self.hard_linked_files).into_values() {
-            for (candidate, aliases) in file.aliases_by_candidate {
-                if aliases == file.hard_link_count {
-                    self.estimates
-                        .entry(candidate)
-                        .or_default()
-                        .add_file(file.logical_size, file.allocated_size);
+    /// The candidates found so far, if they have changed since the last call.
+    pub(crate) fn list_if_changed(&mut self) -> Option<BuildOutputs> {
+        std::mem::take(&mut self.changed).then(|| self.list(RowOrder::AsFound))
+    }
+
+    /// The finished candidate list, largest estimate first.
+    pub(crate) fn finish(self) -> BuildOutputs {
+        self.list(RowOrder::LargestFirst)
+    }
+
+    fn list(&self, order: RowOrder) -> BuildOutputs {
+        // Outer folders are settled first: a folder's place depends on them.
+        let mut outer_first: Vec<usize> = (0..self.folders.len()).collect();
+        outer_first.sort_by_key(|&index| self.folders[index].path.components().count());
+
+        // Evidence stays `None` for a folder hidden inside a build folder that
+        // has its project file.
+        let mut evidence = vec![None; self.folders.len()];
+        // The nearest listed folder containing each folder.
+        let mut above = vec![None; self.folders.len()];
+        // The listed folder that removes each folder's files: itself, unless hidden.
+        let mut holder: Vec<usize> = (0..self.folders.len()).collect();
+        for index in outer_first {
+            let folder = &self.folders[index];
+            for ancestor in folder.path.ancestors().skip(1) {
+                if let Some(&outer) = self.folder_indices.get(ancestor)
+                    && let Some(outer_evidence) = &evidence[outer]
+                {
+                    above[index].get_or_insert(outer);
+                    if matches!(outer_evidence, BuildOutputEvidence::ProjectFile(_)) {
+                        holder[index] = outer;
+                        break;
+                    }
+                }
+                if ancestor == self.root {
+                    break;
+                }
+            }
+            if holder[index] == index {
+                evidence[index] = Some(self.evidence(folder));
+            }
+        }
+
+        // Hard-linked files with every name inside a found folder.
+        let mut hard_linked: BTreeMap<Vec<usize>, RecoveryEstimate> = BTreeMap::new();
+        for file in self.hard_linked_files.values() {
+            if file.names.len() as u64 >= file.hard_link_count {
+                let mut names: Vec<usize> = file.names.iter().map(|&name| holder[name]).collect();
+                names.sort_unstable();
+                hard_linked.entry(names).or_default().add(file.estimate);
+            }
+        }
+
+        // What removing each folder alone would free.
+        let mut alone: Vec<RecoveryEstimate> = self
+            .folders
+            .iter()
+            .map(|folder| folder.single_named)
+            .collect();
+        for (names, estimate) in &hard_linked {
+            let mut names_inside: HashMap<usize, usize> = HashMap::new();
+            for &name in names {
+                for folder in std::iter::successors(Some(name), |&inner| above[inner]) {
+                    *names_inside.entry(folder).or_default() += 1;
+                }
+            }
+            for (folder, count) in names_inside {
+                if count == names.len() {
+                    alone[folder].add(*estimate);
                 }
             }
         }
 
-        let mut possible: Vec<_> = std::mem::take(&mut self.possible).into_iter().collect();
-        possible.sort_by(|(left, _), (right, _)| {
-            left.components()
-                .count()
-                .cmp(&right.components().count())
-                .then_with(|| left.cmp(right))
-        });
-
-        let mut candidates: Vec<PendingCandidate> = Vec::new();
-        let mut candidate_indices = HashMap::new();
-        for (path, class) in possible {
-            if !self.can_surface(&path) {
-                continue;
-            }
-
-            let mut parent = None;
-            let mut hidden_by_project_candidate = false;
-            let mut ancestor = path.parent();
-            while let Some(ancestor_path) = ancestor {
-                if let Some(index) = candidate_indices.get(ancestor_path) {
-                    let candidate: &PendingCandidate = &candidates[*index];
-                    if matches!(&candidate.evidence, BuildOutputEvidence::ProjectFile(_)) {
-                        hidden_by_project_candidate = true;
-                        break;
-                    }
-                    if parent.is_none() {
-                        parent = Some(candidate.path.clone());
-                    }
-                }
-                if ancestor_path == self.root {
-                    break;
-                }
-                ancestor = ancestor_path.parent();
-            }
-            if hidden_by_project_candidate {
-                continue;
-            }
-
-            let evidence = path
-                .parent()
-                .and_then(|parent| self.project_files.get(parent))
-                .and_then(|files| files.matching(class))
-                .cloned()
-                .or_else(|| {
-                    (path == self.root)
-                        .then(|| {
-                            path.parent()
-                                .and_then(|parent| matching_project_file_in_parent(parent, class))
-                        })
-                        .flatten()
-                })
-                .map(BuildOutputEvidence::ProjectFile)
-                .unwrap_or(BuildOutputEvidence::NameOnly);
-
-            let index = candidates.len();
-            candidate_indices.insert(path.clone(), index);
-            candidates.push(PendingCandidate {
-                estimate: self.estimates.remove(&path).unwrap_or_default(),
-                path,
-                class,
-                evidence,
-                parent,
+        let mut listed: Vec<(usize, BuildOutputEvidence)> = evidence
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, evidence)| Some((index, evidence?)))
+            .collect();
+        if let RowOrder::LargestFirst = order {
+            listed.sort_by(|(left, _), (right, _)| {
+                alone[*right]
+                    .estimated_recoverable_bytes
+                    .cmp(&alone[*left].estimated_recoverable_bytes)
+                    .then_with(|| self.folders[*left].path.cmp(&self.folders[*right].path))
             });
         }
 
-        let mut candidates: Vec<_> = candidates
+        let mut position = vec![0; self.folders.len()];
+        for (at, (index, _)) in listed.iter().enumerate() {
+            position[*index] = at;
+        }
+        let parents = listed
+            .iter()
+            .map(|(index, _)| above[*index].map(|outer| position[outer]))
+            .collect();
+        let single_named = listed
+            .iter()
+            .map(|(index, _)| self.folders[*index].single_named)
+            .collect();
+        let candidates: Vec<_> = listed
             .into_iter()
-            .map(|candidate| BuildOutputCandidate {
-                path: candidate.path,
-                class: candidate.class,
-                estimated_recoverable_bytes: candidate.estimate.recoverable_bytes,
-                logical_bytes: candidate.estimate.logical_bytes,
-                approximate_size: candidate.estimate.approximate_size,
-                logical_size_differs: candidate.estimate.logical_size_differs,
-                evidence: candidate.evidence,
-                parent: candidate.parent,
+            .map(|(index, evidence)| BuildOutputCandidate {
+                path: self.folders[index].path.clone(),
+                class: self.folders[index].class,
+                estimated_recoverable_bytes: alone[index].estimated_recoverable_bytes,
+                logical_bytes: alone[index].logical_bytes,
+                approximate_size: alone[index].approximate_size,
+                logical_size_differs: alone[index].logical_size_differs,
+                evidence,
+                parent: above[index].map(|outer| self.folders[outer].path.clone()),
             })
             .collect();
-        candidates.sort_by(|left, right| {
-            right
-                .estimated_recoverable_bytes
-                .cmp(&left.estimated_recoverable_bytes)
-                .then_with(|| left.path.cmp(&right.path))
-        });
-        candidates
+
+        BuildOutputs {
+            positions: candidates
+                .iter()
+                .enumerate()
+                .map(|(at, candidate)| (candidate.path.clone(), at))
+                .collect(),
+            candidates,
+            parents,
+            single_named,
+            hard_linked: hard_linked
+                .into_iter()
+                .map(|(names, estimate)| HardLinkedSpace {
+                    names: names.into_iter().map(|name| position[name]).collect(),
+                    estimate,
+                })
+                .collect(),
+        }
+    }
+
+    fn evidence(&self, folder: &FoundFolder) -> BuildOutputEvidence {
+        folder
+            .path
+            .parent()
+            .and_then(|parent| self.project_files.get(parent))
+            .and_then(|files| files.matching(folder.class))
+            .or_else(|| {
+                self.root_project_file
+                    .as_ref()
+                    .filter(|_| folder.path == self.root)
+            })
+            .map_or(BuildOutputEvidence::NameOnly, |file| {
+                BuildOutputEvidence::ProjectFile(file.clone())
+            })
     }
 
     fn can_surface(&self, candidate: &Path) -> bool {
@@ -328,19 +473,38 @@ impl BuildOutputDiscovery {
         })
     }
 
-    fn candidate_ancestors(&self, path: &Path) -> Vec<PathBuf> {
-        let mut ancestors = Vec::new();
+    fn folder_index(&mut self, path: &Path, class: BuildOutputClass) -> usize {
+        if let Some(&index) = self.folder_indices.get(path) {
+            return index;
+        }
+        self.changed = true;
+        let index = self.folders.len();
+        self.folders.push(FoundFolder {
+            path: path.to_path_buf(),
+            class,
+            single_named: RecoveryEstimate::default(),
+        });
+        self.folder_indices.insert(path.to_path_buf(), index);
+        index
+    }
+
+    /// The found folders containing `path`, innermost first. The walker can
+    /// report a file before the folder around it, so they are recorded here too.
+    fn folders_containing(&mut self, path: &Path) -> Vec<usize> {
+        let mut containing = Vec::new();
         let mut folder = path.parent();
         while let Some(path) = folder {
-            if class_for_path(path).is_some() && self.can_surface(path) {
-                ancestors.push(path.to_path_buf());
+            if let Some(class) = class_for_path(path)
+                && self.can_surface(path)
+            {
+                containing.push(self.folder_index(path, class));
             }
             if path == self.root {
                 break;
             }
             folder = path.parent();
         }
-        ancestors
+        containing
     }
 }
 

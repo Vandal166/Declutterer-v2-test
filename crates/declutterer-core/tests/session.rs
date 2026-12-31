@@ -2,14 +2,16 @@
 //! folders that each test creates. Nothing outside them is read or changed.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
 
 use declutterer_core::{
-    BuildOutputClass, BuildOutputEvidence, DriveSpace, Environment, ProtectedLocations, Refusal,
-    ScanControl, ScanEvent, ScanStatus, Session, SystemEnvironment, Totals, VolumeKind,
+    BuildOutputClass, BuildOutputEvidence, DriveSpace, Environment, ProtectedLocations,
+    RecoveryEstimate, Refusal, Review, ScanControl, ScanEvent, ScanStatus, Session,
+    SystemEnvironment, TickState, Totals, VolumeKind,
 };
 use tempfile::TempDir;
 
@@ -168,9 +170,10 @@ fn totals_are_reported_while_the_scan_is_still_running() {
     );
     let counts: Vec<u64> = events
         .iter()
-        .map(|event| match event {
-            ScanEvent::Progress(progress) => progress.totals.files,
-            ScanEvent::Finished(result) => result.progress.totals.files,
+        .filter_map(|event| match event {
+            ScanEvent::Progress(progress) => Some(progress.totals.files),
+            ScanEvent::Finished(result) => Some(result.progress.totals.files),
+            ScanEvent::BuildOutputs(_) => None,
         })
         .collect();
     assert!(counts.is_sorted(), "counts should only grow: {counts:?}");
@@ -744,4 +747,231 @@ fn build_output_recovery_estimate_counts_in_candidate_hard_link_names_once() {
 
     assert_eq!(candidate.logical_bytes, 16_384);
     assert!(candidate.estimated_recoverable_bytes > 0);
+}
+
+/// Scans `folder` and hands the finished candidate list to a new review.
+fn review_of(folder: &Path) -> Review {
+    let events = scan(folder);
+    let mut review = Review::default();
+    review.update(final_result(&events).build_outputs.clone());
+    review
+}
+
+/// The path under which a scan lists a fixture folder.
+fn listed(folder: &Path) -> PathBuf {
+    fs::canonicalize(folder).unwrap()
+}
+
+/// The recovery estimate shown on the row for `folder`.
+fn row_bytes(review: &Review, folder: &Path) -> u64 {
+    review
+        .candidates()
+        .iter()
+        .find(|candidate| candidate.path == folder)
+        .unwrap_or_else(|| panic!("{folder:?} should be listed"))
+        .estimated_recoverable_bytes
+}
+
+#[test]
+fn ticking_a_candidate_selects_its_estimate_and_unticking_clears_it() {
+    let fixture = TempDir::new().unwrap();
+    write_file(&fixture.path().join("node_modules/a.bin"), 8_192);
+    write_file(&fixture.path().join("target/b.bin"), 12_288);
+    let node_modules = listed(&fixture.path().join("node_modules"));
+    let mut review = review_of(fixture.path());
+    assert_eq!(review.tick_state(&node_modules), TickState::Unticked);
+    assert_eq!(review.selected_recovery(), RecoveryEstimate::default());
+
+    review.set_ticked(&node_modules, true);
+
+    assert_eq!(review.tick_state(&node_modules), TickState::Ticked);
+    let selected = review.selected_recovery();
+    assert_eq!(selected.logical_bytes, 8_192);
+    assert_eq!(
+        selected.estimated_recoverable_bytes,
+        row_bytes(&review, &node_modules)
+    );
+
+    review.set_ticked(&node_modules, false);
+
+    assert_eq!(review.selected_recovery(), RecoveryEstimate::default());
+
+    // Only a listed candidate can be ticked.
+    let scanned_folder = listed(fixture.path());
+    review.set_ticked(&scanned_folder, true);
+    assert_eq!(review.tick_state(&scanned_folder), TickState::Unticked);
+}
+
+#[test]
+fn a_ticked_parent_includes_its_nested_candidates_and_counts_their_bytes_once() {
+    // A name-only `target` is still searched, so the folder inside it is listed too.
+    let fixture = TempDir::new().unwrap();
+    write_file(&fixture.path().join("target/own.bin"), 4_096);
+    write_file(&fixture.path().join("target/app/package.json"), 1);
+    write_file(
+        &fixture.path().join("target/app/node_modules/dep.bin"),
+        16_384,
+    );
+    let outer = listed(&fixture.path().join("target"));
+    let inner = listed(&fixture.path().join("target/app/node_modules"));
+    let mut review = review_of(fixture.path());
+
+    review.set_ticked(&outer, true);
+    assert_eq!(review.tick_state(&inner), TickState::IncludedByParent);
+    assert_eq!(review.selected_recovery().logical_bytes, 4_096 + 1 + 16_384);
+    assert_eq!(
+        review.selected_recovery().estimated_recoverable_bytes,
+        row_bytes(&review, &outer)
+    );
+
+    // Ticking an included folder records nothing of its own.
+    review.set_ticked(&inner, true);
+    review.set_ticked(&outer, false);
+    assert_eq!(review.tick_state(&inner), TickState::Unticked);
+
+    // A child alone includes only the child.
+    review.set_ticked(&inner, true);
+    assert_eq!(review.tick_state(&outer), TickState::Unticked);
+    assert_eq!(review.selected_recovery().logical_bytes, 16_384);
+
+    // Under a ticked parent it shows as included and cannot be unticked.
+    review.set_ticked(&outer, true);
+    review.set_ticked(&inner, false);
+    assert_eq!(review.tick_state(&inner), TickState::IncludedByParent);
+    assert_eq!(review.selected_recovery().logical_bytes, 4_096 + 1 + 16_384);
+
+    // Unticking the parent restores what was ticked before.
+    review.set_ticked(&outer, false);
+    assert_eq!(review.tick_state(&inner), TickState::Ticked);
+    assert_eq!(review.selected_recovery().logical_bytes, 16_384);
+}
+
+#[test]
+fn a_hard_linked_file_is_selected_only_when_all_its_names_are() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path().join("project");
+    // Two names in one folder.
+    write_file(&root.join("node_modules/own.bin"), 4_096);
+    fs::hard_link(
+        root.join("node_modules/own.bin"),
+        root.join("node_modules/alias.bin"),
+    )
+    .unwrap();
+    // Names in two different candidates.
+    write_file(&root.join("node_modules/shared.bin"), 16_384);
+    fs::create_dir(root.join("bin")).unwrap();
+    fs::hard_link(
+        root.join("node_modules/shared.bin"),
+        root.join("bin/shared.bin"),
+    )
+    .unwrap();
+    // A name that no candidate holds, and a name outside the scanned folder.
+    write_file(&root.join("bin/kept.bin"), 8_192);
+    fs::hard_link(root.join("bin/kept.bin"), root.join("kept.bin")).unwrap();
+    write_file(&root.join("bin/far.bin"), 12_288);
+    fs::hard_link(root.join("bin/far.bin"), fixture.path().join("far.bin")).unwrap();
+    let node_modules = listed(&root.join("node_modules"));
+    let bin = listed(&root.join("bin"));
+    let mut review = review_of(&root);
+
+    review.set_ticked(&node_modules, true);
+    assert_eq!(review.selected_recovery().logical_bytes, 4_096);
+
+    review.set_ticked(&node_modules, false);
+    review.set_ticked(&bin, true);
+    assert_eq!(review.selected_recovery(), RecoveryEstimate::default());
+
+    // With both names ticked the shared file counts, once.
+    review.set_ticked(&node_modules, true);
+    let selected = review.selected_recovery();
+    assert_eq!(selected.logical_bytes, 4_096 + 16_384);
+    assert!(
+        selected.estimated_recoverable_bytes
+            > row_bytes(&review, &node_modules) + row_bytes(&review, &bin)
+    );
+}
+
+#[test]
+fn a_candidate_ticked_while_the_scan_runs_stays_ticked_in_the_result() {
+    let fixture = TempDir::new().unwrap();
+    write_file(&fixture.path().join("node_modules/a.bin"), 8_192);
+    let node_modules = listed(&fixture.path().join("node_modules"));
+    let session = Session::new(FakeEnvironment);
+    let plan = session.prepare(&fixture.path().to_string_lossy()).unwrap();
+    let mut review = Review::default();
+    let mut finished = false;
+
+    for event in session.start(&plan).iter() {
+        match event {
+            ScanEvent::BuildOutputs(found) => {
+                review.update(found);
+                review.set_ticked(&node_modules, true);
+            }
+            ScanEvent::Finished(result) => {
+                assert_eq!(
+                    review.tick_state(&node_modules),
+                    TickState::Ticked,
+                    "the folder should be listed and ticked before the scan finishes"
+                );
+                review.update(result.build_outputs);
+                finished = true;
+            }
+            ScanEvent::Progress(_) => {}
+        }
+    }
+
+    assert!(finished);
+    assert_eq!(review.tick_state(&node_modules), TickState::Ticked);
+    assert_eq!(review.selected_recovery().logical_bytes, 8_192);
+}
+
+#[test]
+fn candidates_are_counted_by_class_including_nested_ones() {
+    let fixture = TempDir::new().unwrap();
+    write_file(&fixture.path().join("target/target/a.bin"), 1);
+    write_file(&fixture.path().join("bin/b.bin"), 1);
+    write_file(&fixture.path().join("node_modules/c.bin"), 1);
+
+    let review = review_of(fixture.path());
+
+    assert_eq!(
+        review.candidates().counts_by_class(),
+        BTreeMap::from([
+            (BuildOutputClass::Target, 2),
+            (BuildOutputClass::Bin, 1),
+            (BuildOutputClass::NodeModules, 1),
+        ])
+    );
+}
+
+#[test]
+fn free_space_is_read_for_the_drive_holding_the_scanned_folder() {
+    let fixture = TempDir::new().unwrap();
+    let folder = fixture.path().join("fixed-drive");
+    fs::create_dir(&folder).unwrap();
+    let session = Session::new(DrivesEnvironment { roots: Vec::new() });
+    let plan = session.prepare(&folder.to_string_lossy()).unwrap();
+
+    assert_eq!(
+        session.volume_space(&plan),
+        Some(DriveSpace {
+            capacity_bytes: 10_000,
+            free_bytes: 4_000,
+        })
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn the_real_machine_reports_free_space_for_a_folder() {
+    let fixture = TempDir::new().unwrap();
+    let session = Session::new(SystemEnvironment);
+    let plan = session.prepare(&fixture.path().to_string_lossy()).unwrap();
+
+    let space = session
+        .volume_space(&plan)
+        .expect("a local folder is on a drive");
+
+    assert!(space.capacity_bytes > 0);
+    assert!(space.free_bytes <= space.capacity_bytes);
 }
