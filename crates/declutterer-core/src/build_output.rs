@@ -125,14 +125,14 @@ impl Deref for BuildOutputs {
 
 impl BuildOutputs {
     /// Keep explicitly preserved rows available when later evidence hides them.
-    pub(crate) fn with_preserved(mut self, excluded: &HashSet<PathBuf>) -> Self {
+    pub(crate) fn with_preserved(mut self, preserved: &HashSet<PathBuf>) -> Self {
         let Some(all) = self.all_candidates.take() else {
             return self;
         };
-        if !excluded.iter().any(|path| self.position(path).is_none()) {
+        if !preserved.iter().any(|path| self.position(path).is_none()) {
             return self;
         }
-        let visible: HashSet<_> = self.positions.keys().chain(excluded).collect();
+        let visible: HashSet<_> = self.positions.keys().chain(preserved).collect();
         let mut positions = HashMap::new();
         let mut candidates = Vec::new();
         for candidate in &all.candidates {
@@ -668,6 +668,8 @@ mod tests {
         let mut discovery = BuildOutputDiscovery::new(root, ProtectedLocations::default());
         discovery.visit_file(parent.join("own"), 10, Some(10), None, None);
         discovery.visit_file(child.join("kept"), 20, Some(20), None, None);
+        discovery.visit_file(parent.join("shared"), 5, Some(5), Some((1, 2)), Some(2));
+        discovery.visit_file(child.join("alias"), 5, Some(5), Some((1, 2)), Some(2));
         let mut review = Review::default();
         review.update(discovery.list_if_changed().unwrap());
         review.set_ticked(&parent, true);
@@ -681,7 +683,16 @@ mod tests {
         assert_eq!(review.candidates().len(), 2);
         assert_eq!(review.tick_state(&child), TickState::Unticked);
         assert_eq!(review.selected_recovery().logical_bytes, 10);
+        let finished = discovery.finish();
+        review.update(finished.clone());
+        assert_eq!(review.tick_state(&child), TickState::Unticked);
+        assert_eq!(review.selected_recovery().logical_bytes, 10);
+        review.set_ticked(&parent, false);
         review.set_ticked(&child, true);
-        assert_eq!(review.selected_recovery().logical_bytes, 30);
+        review.update(finished);
+        assert_eq!(review.tick_state(&child), TickState::Ticked);
+        assert_eq!(review.selected_recovery().logical_bytes, 20);
+        review.set_ticked(&parent, true);
+        assert_eq!(review.selected_recovery().logical_bytes, 35);
     }
 }

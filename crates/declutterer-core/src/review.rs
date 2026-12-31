@@ -22,15 +22,19 @@ pub struct Review {
     found: BuildOutputs,
     ticked: HashSet<PathBuf>,
     excluded: HashSet<PathBuf>,
+    /// Rows the user explicitly preserved, even if later evidence hides them.
+    preserved_rows: HashSet<PathBuf>,
 }
 
 impl Review {
     /// Takes the latest candidate list from the scan. Ticks on folders that are
     /// no longer candidates are dropped, so nothing unseen stays selected.
     pub fn update(&mut self, found: BuildOutputs) {
-        let found = found.with_preserved(&self.excluded);
+        let found = found.with_preserved(&self.preserved_rows);
         self.ticked.retain(|path| found.position(path).is_some());
         self.excluded.retain(|path| found.position(path).is_some());
+        self.preserved_rows
+            .retain(|path| found.position(path).is_some());
         self.found = found;
     }
 
@@ -59,6 +63,7 @@ impl Review {
                 self.ticked.retain(|other| !other.starts_with(path));
                 self.excluded.retain(|other| !other.starts_with(path));
                 self.excluded.insert(path.to_path_buf());
+                self.preserved_rows.insert(path.to_path_buf());
             } else {
                 self.excluded.remove(path);
             }
