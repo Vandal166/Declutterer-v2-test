@@ -962,6 +962,107 @@ fn an_opted_in_protected_location_stays_unticked() {
 }
 
 #[test]
+fn a_build_folder_cannot_include_a_protected_location() {
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    let target = root.join("target");
+    let protected = target.join("installed");
+    write_file(&root.join("Cargo.toml"), 1);
+    write_file(&target.join("output"), 10);
+    write_file(&protected.join("private"), 20);
+    let environment = ProtectedEnvironment {
+        locations: ProtectedLocations {
+            roots: vec![fs::canonicalize(&protected).unwrap()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let events = scan_with_environment(root, environment);
+    let result = final_result(&events);
+    assert_eq!(result.progress.totals.logical_bytes, 31);
+    assert!(result.build_outputs.is_empty());
+}
+
+#[test]
+fn protected_roots_match_windows_path_spelling_and_only_the_exact_root_unlocks() {
+    let fixture = TempDir::new().unwrap();
+    let protected = fixture.path().join("éditeur");
+    let project = protected.join("Editor");
+    write_file(&project.join("Cargo.toml"), 1);
+    write_file(&project.join("target/output"), 10);
+    let canonical = fs::canonicalize(&protected).unwrap();
+    let alternate = declutterer_core::display_path(&canonical).to_uppercase();
+    let environment = ProtectedEnvironment {
+        locations: ProtectedLocations {
+            roots: vec![alternate.into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    for scan_root in [fixture.path(), project.as_path()] {
+        let events = scan_with_environment(scan_root, environment.clone());
+        let result = final_result(&events);
+        assert_eq!(result.progress.totals.logical_bytes, 11);
+        assert!(result.build_outputs.is_empty(), "{scan_root:?}");
+    }
+
+    let events = scan_with_environment(&protected, environment);
+    let candidates = &final_result(&events).build_outputs;
+    assert_eq!(candidates.len(), 1);
+    let mut review = Review::default();
+    review.update(candidates.clone());
+    assert_eq!(
+        review.tick_state(&listed(&project.join("target"))),
+        TickState::Unticked
+    );
+}
+
+#[test]
+fn locked_folders_stay_unselectable_when_scanned_or_contained_in_an_opted_in_root() {
+    let fixture = TempDir::new().unwrap();
+    let protected = fixture.path().join("target");
+    let locked = protected.join("Package Cache");
+    let inside_locked = locked.join("Setup");
+    let allowed = protected.join("Editor");
+    write_file(&fixture.path().join("Cargo.toml"), 1);
+    write_file(&inside_locked.join("Cargo.toml"), 1);
+    write_file(&inside_locked.join("target/locked"), 20);
+    write_file(&allowed.join("Cargo.toml"), 1);
+    write_file(&allowed.join("target/output"), 10);
+    let environment = ProtectedEnvironment {
+        locations: ProtectedLocations {
+            roots: vec![fs::canonicalize(&protected).unwrap()],
+            locked_roots: vec![fs::canonicalize(&locked).unwrap()],
+        },
+        ..Default::default()
+    };
+
+    for scan_root in [locked.as_path(), inside_locked.as_path()] {
+        let events = scan_with_environment(scan_root, environment.clone());
+        let result = final_result(&events);
+        assert_eq!(result.progress.totals.logical_bytes, 21);
+        assert!(result.build_outputs.is_empty());
+    }
+
+    let events = scan_with_environment(&protected, environment);
+    let result = final_result(&events);
+    assert_eq!(result.progress.totals.logical_bytes, 32);
+    assert_eq!(result.build_outputs.len(), 1);
+    assert_eq!(
+        result.build_outputs[0].path,
+        listed(&allowed.join("target"))
+    );
+    let mut review = Review::default();
+    review.update(result.build_outputs.clone());
+    assert_eq!(
+        review.tick_state(&listed(&allowed.join("target"))),
+        TickState::Unticked
+    );
+}
+
+#[test]
 fn an_unknown_profile_prevents_preselection() {
     let fixture = TempDir::new().unwrap();
     write_file(&fixture.path().join("Cargo.toml"), 1);
