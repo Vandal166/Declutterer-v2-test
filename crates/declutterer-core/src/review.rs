@@ -28,6 +28,7 @@ impl Review {
     /// Takes the latest candidate list from the scan. Ticks on folders that are
     /// no longer candidates are dropped, so nothing unseen stays selected.
     pub fn update(&mut self, found: BuildOutputs) {
+        let found = found.with_preserved(&self.excluded);
         self.ticked.retain(|path| found.position(path).is_some());
         self.excluded.retain(|path| found.position(path).is_some());
         self.found = found;

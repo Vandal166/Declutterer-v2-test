@@ -9,7 +9,7 @@
 **Spec:** `.scratch/declutterer-v2/spec.md`, user stories 23, 33-35, 84. Where older docs differ, the spec applies.
 
 - [x] I can tick and untick candidates, including while the scan runs.
-- [x] Ticking a parent includes its contents; ticking a child alone includes only the child. While a parent is ticked, its nested candidates show as included and cannot be unticked (ticket 20 adds that).
+- [x] Ticking a parent includes its contents; ticking a child alone includes only the child. An included nested candidate can be unticked to preserve its subtree.
 - [x] The selected estimate counts overlapping bytes once and hard-link aliases once.
 - [x] A hard-linked file counts as recoverable only when all its names are selected.
 - [x] An overview shows completeness, skipped count, candidate counts by class, selected recovery and actual volume free space, with free space kept separate from estimates.

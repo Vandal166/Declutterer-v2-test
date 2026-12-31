@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     ops::Deref,
     path::{Path, PathBuf},
@@ -102,6 +102,9 @@ pub struct BuildOutputs {
     single_named: Vec<RecoveryEstimate>,
     /// Hard-linked files whose names are all inside candidates.
     hard_linked: Vec<HardLinkedSpace>,
+    /// Full scan scopes, used to retain a previously excluded row if evidence
+    /// later hides it inside a project folder.
+    all_candidates: Option<Box<BuildOutputs>>,
 }
 
 /// Hard-linked files that have their names in the same candidates.
@@ -121,6 +124,71 @@ impl Deref for BuildOutputs {
 }
 
 impl BuildOutputs {
+    /// Keep explicitly preserved rows available when later evidence hides them.
+    pub(crate) fn with_preserved(mut self, excluded: &HashSet<PathBuf>) -> Self {
+        let Some(all) = self.all_candidates.take() else {
+            return self;
+        };
+        if !excluded.iter().any(|path| self.position(path).is_none()) {
+            return self;
+        }
+        let visible: HashSet<_> = self.positions.keys().chain(excluded).collect();
+        let mut positions = HashMap::new();
+        let mut candidates = Vec::new();
+        for candidate in &all.candidates {
+            if visible.contains(&candidate.path) {
+                positions.insert(candidate.path.clone(), candidates.len());
+                candidates.push(candidate.clone());
+            }
+        }
+        let retained = |position: usize| {
+            std::iter::once(position)
+                .chain(all.containing(position))
+                .find_map(|index| positions.get(&all[index].path).copied())
+        };
+        let mut single_named = vec![RecoveryEstimate::default(); candidates.len()];
+        for (index, estimate) in all.single_named.iter().enumerate() {
+            if let Some(position) = retained(index) {
+                single_named[position].add(*estimate);
+            }
+        }
+        let paths: Vec<_> = candidates
+            .iter()
+            .map(|candidate| candidate.path.clone())
+            .collect();
+        let parents = candidates
+            .iter_mut()
+            .map(|candidate| {
+                let original = all.position(&candidate.path).unwrap();
+                let parent = all
+                    .containing(original)
+                    .find_map(|index| positions.get(&all[index].path).copied());
+                candidate.parent = parent.map(|index| paths[index].clone());
+                parent
+            })
+            .collect();
+        let hard_linked = all
+            .hard_linked
+            .iter()
+            .filter_map(|space| {
+                let names: Option<Vec<_>> =
+                    space.names.iter().map(|&index| retained(index)).collect();
+                Some(HardLinkedSpace {
+                    names: names?,
+                    estimate: space.estimate,
+                })
+            })
+            .collect();
+        Self {
+            candidates,
+            positions,
+            parents,
+            single_named,
+            hard_linked,
+            all_candidates: None,
+        }
+    }
+
     /// How many candidates there are of each class, nested ones included.
     pub fn counts_by_class(&self) -> BTreeMap<BuildOutputClass, usize> {
         let mut counts = BTreeMap::new();
@@ -312,15 +380,23 @@ impl BuildOutputDiscovery {
 
     /// The candidates found so far, if they have changed since the last call.
     pub(crate) fn list_if_changed(&mut self) -> Option<BuildOutputs> {
-        std::mem::take(&mut self.changed).then(|| self.list(RowOrder::AsFound))
+        std::mem::take(&mut self.changed).then(|| self.snapshot(RowOrder::AsFound))
     }
 
     /// The finished candidate list, largest estimate first.
     pub(crate) fn finish(self) -> BuildOutputs {
-        self.list(RowOrder::LargestFirst)
+        self.snapshot(RowOrder::LargestFirst)
     }
 
-    fn list(&self, order: RowOrder) -> BuildOutputs {
+    fn snapshot(&self, order: RowOrder) -> BuildOutputs {
+        let mut listed = self.list(order, false);
+        if listed.len() < self.folders.len() {
+            listed.all_candidates = Some(Box::new(self.list(order, true)));
+        }
+        listed
+    }
+
+    fn list(&self, order: RowOrder, include_hidden: bool) -> BuildOutputs {
         // Outer folders are settled first: a folder's place depends on them.
         let mut outer_first: Vec<usize> = (0..self.folders.len()).collect();
         outer_first.sort_by_key(|&index| self.folders[index].path.components().count());
@@ -339,6 +415,9 @@ impl BuildOutputDiscovery {
                     && let Some(outer_evidence) = &evidence[outer]
                 {
                     above[index].get_or_insert(outer);
+                    if include_hidden {
+                        break;
+                    }
                     if matches!(outer_evidence, BuildOutputEvidence::ProjectFile(_)) {
                         holder[index] = outer;
                         break;
@@ -445,6 +524,7 @@ impl BuildOutputDiscovery {
                     estimate,
                 })
                 .collect(),
+            all_candidates: None,
         }
     }
 
@@ -571,5 +651,37 @@ fn matches_project_file(class: BuildOutputClass, path: &Path) -> bool {
             name.eq_ignore_ascii_case("pyproject.toml")
                 || name.eq_ignore_ascii_case("requirements.txt")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BuildOutputDiscovery, ProtectedLocations};
+    use crate::{Review, TickState};
+    use std::path::Path;
+
+    #[test]
+    fn late_project_evidence_keeps_a_preserved_child_available() {
+        let root = Path::new("root");
+        let parent = root.join("target");
+        let child = parent.join("bin");
+        let mut discovery = BuildOutputDiscovery::new(root, ProtectedLocations::default());
+        discovery.visit_file(parent.join("own"), 10, Some(10), None, None);
+        discovery.visit_file(child.join("kept"), 20, Some(20), None, None);
+        let mut review = Review::default();
+        review.update(discovery.list_if_changed().unwrap());
+        review.set_ticked(&parent, true);
+        review.set_ticked(&child, false);
+        assert_eq!(review.selected_recovery().logical_bytes, 10);
+
+        discovery.visit_file(root.join("Cargo.toml"), 1, Some(1), None, None);
+        let updated = discovery.list_if_changed().unwrap();
+        assert_eq!(updated.len(), 1);
+        review.update(updated);
+        assert_eq!(review.candidates().len(), 2);
+        assert_eq!(review.tick_state(&child), TickState::Unticked);
+        assert_eq!(review.selected_recovery().logical_bytes, 10);
+        review.set_ticked(&child, true);
+        assert_eq!(review.selected_recovery().logical_bytes, 30);
     }
 }
