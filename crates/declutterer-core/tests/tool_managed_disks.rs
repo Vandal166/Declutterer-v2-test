@@ -112,7 +112,7 @@ fn docker_instructions_do_not_prune_volumes() {
     };
     let steps = disk.shrink_steps().join("\n");
     assert!(steps.contains("docker system prune"));
-    assert!(!steps.contains("--volumes"));
+    assert!(steps.contains("Do not add --volumes"));
     assert!(steps.contains("wsl --shutdown"));
     assert!(steps.contains("diskpart"));
     assert!(steps.contains("docker_data.vhdx"));

@@ -31,7 +31,7 @@ impl ToolManagedDisk {
                 ]
             }
             ToolManagedDiskKind::Docker => vec![
-                "Run docker system prune to remove unused Docker data. Review the prompt before proceeding.".into(),
+                "Run docker system prune to remove unused Docker data. Do not add --volumes. Review the prompt before proceeding.".into(),
                 "Quit Docker Desktop.".into(),
                 "Run wsl --shutdown.".into(),
                 format!(
@@ -50,8 +50,6 @@ pub(crate) fn system_disks(_: &std::path::Path) -> Vec<ToolManagedDisk> {
 
 #[cfg(windows)]
 pub(crate) fn system_disks(scan_root: &std::path::Path) -> Vec<ToolManagedDisk> {
-    use std::fs;
-
     use crate::{Environment, SystemEnvironment, VolumeKind};
 
     let environment = SystemEnvironment;
@@ -64,13 +62,11 @@ pub(crate) fn system_disks(scan_root: &std::path::Path) -> Vec<ToolManagedDisk> 
         ) {
             return;
         }
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            return;
-        };
-        if !metadata.is_file() {
+        // Check each component before accessing the next. Keep the checked
+        // spelling so canonicalization cannot follow a reparse point.
+        if !safe_local_file(&path) {
             return;
         }
-        let path = fs::canonicalize(&path).unwrap_or(path);
         if !same_drive(&path, scan_root)
             || !matches!(
                 environment.volume_kind(&path),
@@ -163,24 +159,86 @@ fn same_drive(left: &std::path::Path, right: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
-fn docker_data_folder(settings: &std::path::Path) -> Option<PathBuf> {
-    // Limit the amount read from an unexpected or damaged settings file.
+fn safe_local_file(path: &std::path::Path) -> bool {
+    use std::{
+        fs,
+        os::windows::fs::MetadataExt,
+        path::{Component, Prefix},
+    };
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
     use crate::{Environment, SystemEnvironment, VolumeKind};
-    use std::{io::Read, os::windows::fs::MetadataExt};
-    if !matches!(
-        SystemEnvironment.volume_kind(settings),
-        VolumeKind::Fixed | VolumeKind::Removable
-    ) {
-        return None;
-    }
-    let metadata = std::fs::symlink_metadata(settings).ok()?;
-    // Never open a reparse point or an offline/recall-marked settings file.
-    if !metadata.is_file()
-        || metadata.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0
+
+    // Reject UNC, device paths and parent traversal before any filesystem call.
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        || !matches!(
+            SystemEnvironment.volume_kind(path),
+            VolumeKind::Fixed | VolumeKind::Removable
+        )
     {
+        return false;
+    }
+
+    let unsafe_attributes = FILE_ATTRIBUTE_REPARSE_POINT.0
+        | FILE_ATTRIBUTE_OFFLINE.0
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for ancestor in ancestors.into_iter().rev() {
+        let Ok(metadata) = fs::symlink_metadata(ancestor) else {
+            return false;
+        };
+        if metadata.file_attributes() & unsafe_attributes != 0 {
+            return false;
+        }
+        if ancestor == path {
+            return metadata.is_file();
+        }
+        if !metadata.is_dir() {
+            return false;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn docker_data_folder(settings: &std::path::Path) -> Option<PathBuf> {
+    use std::{
+        io::Read,
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+    };
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    if !safe_local_file(settings) {
         return None;
     }
-    let file = std::fs::File::open(settings).ok()?;
+    // Open the final entry without following a reparse point, and recheck the
+    // opened handle before reading in case the entry changed after the check.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(settings)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    let unsafe_attributes = FILE_ATTRIBUTE_REPARSE_POINT.0
+        | FILE_ATTRIBUTE_OFFLINE.0
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+    if !metadata.is_file() || metadata.file_attributes() & unsafe_attributes != 0 {
+        return None;
+    }
+    // Limit the amount read from an unexpected or damaged settings file.
     let mut bytes = Vec::new();
     file.take(1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() > 1024 * 1024 {
@@ -327,4 +385,45 @@ fn allocated_bytes(path: &std::path::Path) -> Option<u64> {
     let _ = unsafe { CloseHandle(handle) };
     result.ok()?;
     u64::try_from(info.AllocationSize).ok()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::{fs, process::Command};
+
+    use tempfile::TempDir;
+
+    use super::{docker_data_folder, safe_local_file};
+
+    #[test]
+    fn settings_are_read_only_through_ordinary_local_directories() {
+        let fixture = TempDir::new().unwrap();
+        let directory = fixture.path().join("settings");
+        fs::create_dir(&directory).unwrap();
+        let settings = directory.join("settings-store.json");
+        let data_folder = fixture.path().join("docker-data");
+        let contents = serde_json::json!({ "DataFolder": data_folder }).to_string();
+        fs::write(&settings, contents).unwrap();
+
+        assert!(safe_local_file(&settings));
+        assert_eq!(docker_data_folder(&settings), Some(data_folder));
+        assert!(!safe_local_file(
+            &directory.join("..").join("settings/settings-store.json")
+        ));
+        assert!(!safe_local_file(std::path::Path::new(
+            r"\\server\share\settings-store.json"
+        )));
+
+        let junction = fixture.path().join("junction");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&directory)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let through_junction = junction.join("settings-store.json");
+        assert!(!safe_local_file(&through_junction));
+        assert_eq!(docker_data_folder(&through_junction), None);
+    }
 }
