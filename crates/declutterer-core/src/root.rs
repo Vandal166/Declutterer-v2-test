@@ -61,6 +61,7 @@ pub enum Refusal {
     NotFixedOrRemovable,
     NotFound,
     NotAFolder,
+    CloudOnly,
     CannotOpen(String),
 }
 
@@ -80,6 +81,9 @@ impl fmt::Display for Refusal {
             }
             Self::NotFound => f.write_str("There is no folder at this path."),
             Self::NotAFolder => f.write_str("This is a file, not a folder."),
+            Self::CloudOnly => {
+                f.write_str("This folder is cloud-only. Scanning it could download content.")
+            }
             Self::CannotOpen(error) => write!(f, "This folder cannot be opened: {error}"),
         }
     }
@@ -107,7 +111,13 @@ pub(crate) fn check_path(path: &Path, environment: &impl Environment) -> Result<
         return Err(Refusal::Network);
     }
 
+    if has_cloud_only_ancestor(path, environment) {
+        return Err(Refusal::CloudOnly);
+    }
     let root = fs::canonicalize(path).map_err(refusal_from_io)?;
+    if has_cloud_only_ancestor(&root, environment) {
+        return Err(Refusal::CloudOnly);
+    }
     // A link, junction or substituted drive may lead somewhere else, so ask again.
     match environment.volume_kind(&root) {
         VolumeKind::Fixed | VolumeKind::Removable => {}
@@ -155,6 +165,16 @@ fn list_folders(plan: ScanPlan) -> Result<FolderListing, Refusal> {
         folders,
         plan,
     })
+}
+
+/// Check from the drive root down before opening a typed path. Entering a
+/// cloud-only directory can otherwise fetch its contents just to resolve a child.
+fn has_cloud_only_ancestor(path: &Path, environment: &impl Environment) -> bool {
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.reverse();
+    ancestors
+        .into_iter()
+        .any(|ancestor| environment.is_cloud_only(ancestor, None))
 }
 
 fn refusal_from_io(error: io::Error) -> Refusal {

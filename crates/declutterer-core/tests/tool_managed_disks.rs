@@ -90,9 +90,10 @@ fn a_candidate_containing_a_managed_disk_cannot_be_ticked_or_preselected() {
         .unwrap();
     assert!(
         candidate
-            .selection_blocked
+            .selection_block
             .as_ref()
             .unwrap()
+            .reason()
             .contains("tool-managed")
     );
     let mut review = Review::default();
@@ -144,7 +145,7 @@ fn managed_disks_block_every_containing_candidate_but_leave_siblings_selectable(
                 .iter()
                 .find(|row| row.path == *path)
                 .unwrap()
-                .selection_blocked
+                .selection_block
                 .is_some()
         );
         review.set_ticked(path, true);

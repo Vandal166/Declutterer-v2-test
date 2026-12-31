@@ -586,7 +586,7 @@ fn show_build_output_row(
         );
         let checkbox = egui::Checkbox::new(&mut ticked, egui::RichText::new(title).strong());
         if ui
-            .add_enabled(candidate.selection_blocked.is_none(), checkbox)
+            .add_enabled(candidate.selection_block.is_none(), checkbox)
             .changed()
         {
             *toggled = Some((candidate.path.clone(), ticked));
@@ -604,6 +604,15 @@ fn show_build_output_details(
     candidate: &BuildOutputCandidate,
     state: TickState,
 ) {
+    if let Some(block) = candidate.selection_block {
+        ui.small(format!("Cannot select: {}", block.reason()));
+    }
+    if candidate.is_synced {
+        ui.small("Synced location. Deleting this folder also removes its contents from the cloud and other devices.");
+    }
+    if state == TickState::Pending {
+        ui.small("Selection pending until the folder has been fully read.");
+    }
     if state == TickState::IncludedByParent {
         ui.small("Included with the folder above. Untick to preserve this folder.");
     }
@@ -645,6 +654,7 @@ fn show_build_output_details(
         }
         BuildOutputPreselection::UnknownProfile => "The user profile location is unavailable",
         BuildOutputPreselection::ProtectedLocation => "In or around a protected location",
+        BuildOutputPreselection::SyncedLocation => "Synced location is left unticked",
         BuildOutputPreselection::ContainsDatabase => "Folder contains a database file",
         BuildOutputPreselection::ContainsToolManagedDisk => {
             "Folder contains a tool-managed disk and cannot be selected"
@@ -652,8 +662,8 @@ fn show_build_output_details(
         BuildOutputPreselection::Incomplete => "Folder has not been fully read",
     };
     ui.small(format!("Preselection: {reason}"));
-    if let Some(reason) = &candidate.selection_blocked {
-        ui.label(reason);
+    if let Some(block) = candidate.selection_block {
+        ui.label(block.reason());
     }
 }
 
