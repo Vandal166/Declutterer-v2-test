@@ -12,6 +12,9 @@ use crate::build_output::{BuildOutputPreselection, BuildOutputs, RecoveryEstimat
 pub enum TickState {
     Unticked,
     Ticked,
+    /// The user requested this folder, but its contents are still being read.
+    /// Pending folders are excluded from the actual selection and recovery.
+    Pending,
     /// Included by a ticked ancestor. It can be unticked to preserve its subtree.
     IncludedByParent,
 }
@@ -125,6 +128,10 @@ impl Review {
         };
         if self.found[position].selection_block.is_some() || self.excluded.contains(path) {
             TickState::Unticked
+        } else if !self.found[position].contents_complete
+            && (self.selected_ancestor(position) || self.ticked.contains(path))
+        {
+            TickState::Pending
         } else if self.selected_ancestor(position) {
             TickState::IncludedByParent
         } else if self.ticked.contains(path) {
@@ -169,7 +176,12 @@ impl Review {
         let selected: Vec<bool> = self
             .found
             .iter()
-            .map(|candidate| self.tick_state(&candidate.path) != TickState::Unticked)
+            .map(|candidate| {
+                matches!(
+                    self.tick_state(&candidate.path),
+                    TickState::Ticked | TickState::IncludedByParent
+                )
+            })
             .collect();
         self.found.recovery(&selected)
     }

@@ -33,10 +33,8 @@ impl SystemWalker {
     }
 
     #[cfg(windows)]
-    fn in_sync_root(&self, path: &Path) -> bool {
-        self.sync_roots
-            .iter()
-            .any(|root| crate::build_output::path_is_within(path, root))
+    fn can_visit_reparse(&self, path: &Path) -> bool {
+        can_visit_reparse(path, &self.sync_roots)
     }
 }
 
@@ -99,9 +97,7 @@ impl Walker for SystemWalker {
                     return false;
                 }
                 !attributes.contains(FileAttributes::REPARSE_POINT)
-                    || sync_roots
-                        .iter()
-                        .any(|root| crate::build_output::path_is_within(&path, root))
+                    || can_visit_reparse(&path, &sync_roots)
             },
         );
 
@@ -167,7 +163,7 @@ impl Walker for SystemWalker {
                     if metadata
                         .file_attributes()
                         .contains(FileAttributes::REPARSE_POINT)
-                        && !self.in_sync_root(&path)
+                        && !self.can_visit_reparse(&path)
                     {
                         visit(WalkerItem::Link { path });
                     } else if entry.file_type.is_dir() {
@@ -188,6 +184,68 @@ impl Walker for SystemWalker {
 
         cancelled.load(Ordering::Acquire)
     }
+}
+
+/// Admit only the Windows cloud reparse tags inside a registered sync root.
+/// Unknown tags and failed attribute queries remain skipped.
+#[cfg(windows)]
+fn can_visit_reparse(path: &Path, sync_roots: &[PathBuf]) -> bool {
+    sync_roots
+        .iter()
+        .any(|root| crate::build_output::path_is_within(path, root))
+        && reparse_tag(path).is_some_and(is_cloud_tag)
+}
+
+#[cfg(windows)]
+pub(crate) fn is_cloud_tag(tag: u32) -> bool {
+    use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK};
+    tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
+}
+
+#[cfg(windows)]
+pub(crate) fn reparse_tag(path: &Path) -> Option<u32> {
+    use std::{mem::size_of, os::windows::ffi::OsStrExt};
+    use windows::{
+        Win32::{
+            Foundation::CloseHandle,
+            Storage::FileSystem::{
+                CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+                GetFileInformationByHandleEx, OPEN_EXISTING,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: the UTF-16 path is NUL-terminated. Open only the entry's
+    // attributes, including for directories, without following its reparse point.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .ok()?;
+    let mut information = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: the handle is valid and the output buffer has the stated size.
+    let result = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&raw mut information).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    // SAFETY: this function owns the handle returned by CreateFileW.
+    let _ = unsafe { CloseHandle(handle) };
+    result.ok().map(|()| information.ReparseTag)
 }
 
 #[cfg(windows)]
@@ -372,4 +430,22 @@ fn file_id(_metadata: &fs::Metadata) -> Option<(u64, u64)> {
 #[cfg(all(not(windows), not(unix)))]
 fn hard_link_count(_metadata: &fs::Metadata) -> Option<u64> {
     None
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::is_cloud_tag;
+    use windows::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+    };
+
+    #[test]
+    fn only_cloud_reparse_tags_are_accepted() {
+        for variant in 0..16 {
+            assert!(is_cloud_tag(IO_REPARSE_TAG_CLOUD | (variant << 12)));
+        }
+        assert!(!is_cloud_tag(IO_REPARSE_TAG_MOUNT_POINT));
+        assert!(!is_cloud_tag(IO_REPARSE_TAG_SYMLINK));
+        assert!(!is_cloud_tag(0));
+    }
 }

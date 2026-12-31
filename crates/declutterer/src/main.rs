@@ -584,6 +584,9 @@ fn show_build_output_details(
     if candidate.is_synced {
         ui.small("Synced location. Deleting this folder also removes its contents from the cloud and other devices.");
     }
+    if state == TickState::Pending {
+        ui.small("Selection pending until the folder has been fully read.");
+    }
     if state == TickState::IncludedByParent {
         ui.small("Included with the folder above. Untick to preserve this folder.");
     }

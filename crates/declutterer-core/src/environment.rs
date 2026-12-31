@@ -190,24 +190,79 @@ fn system_sync_roots() -> Option<Vec<PathBuf>> {
         return None;
     }
     let roots = (|| {
-        let registered = StorageProviderSyncRootManager::GetCurrentSyncRoots()?;
+        let registered = StorageProviderSyncRootManager::GetCurrentSyncRoots().ok()?;
         let mut roots = Vec::new();
-        for index in 0..registered.Size()? {
+        for index in 0..registered.Size().ok()? {
             let item = registered
-                .GetAt(index)?
-                .Path()?
-                .cast::<IStorageItem>()?
-                .Path()?;
-            if !item.is_empty() {
-                roots.push(PathBuf::from(item.to_string()));
+                .GetAt(index)
+                .ok()?
+                .Path()
+                .ok()?
+                .cast::<IStorageItem>()
+                .ok()?
+                .Path()
+                .ok()?;
+            if item.is_empty() {
+                return None;
+            }
+            // Network roots cannot overlap the local volumes we scan. Never
+            // open them to resolve their spelling.
+            let path = PathBuf::from(item.to_string());
+            match SystemEnvironment.volume_kind(&path) {
+                VolumeKind::Network => continue,
+                VolumeKind::Fixed | VolumeKind::Removable => {
+                    roots.push(normalize_sync_root(&path)?);
+                }
+                VolumeKind::Other => return None,
             }
         }
-        windows::core::Result::Ok(roots)
-    })()
-    .ok();
+        Some(roots)
+    })();
     // SAFETY: matches the successful RoInitialize above.
     unsafe { RoUninitialize() };
     roots
+}
+
+/// Resolve registered roots to the same spelling as scan paths. Check every
+/// ancestor first so resolution cannot follow a junction or open a remote
+/// placeholder. An unknown root makes sync status unavailable for the scan.
+#[cfg(windows)]
+fn normalize_sync_root(path: &Path) -> Option<PathBuf> {
+    use std::{
+        os::windows::fs::MetadataExt,
+        path::{Component, Prefix},
+    };
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.reverse();
+    for ancestor in ancestors {
+        let metadata = std::fs::symlink_metadata(ancestor).ok()?;
+        let attributes = metadata.file_attributes();
+        if SystemEnvironment.is_cloud_only(ancestor, Some(attributes)) {
+            return None;
+        }
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            && !crate::walker::reparse_tag(ancestor).is_some_and(crate::walker::is_cloud_tag)
+        {
+            return None;
+        }
+    }
+    let normalized = std::fs::canonicalize(path).ok()?;
+    matches!(
+        SystemEnvironment.volume_kind(&normalized),
+        VolumeKind::Fixed | VolumeKind::Removable
+    )
+    .then_some(normalized)
 }
 
 #[cfg(windows)]
@@ -277,5 +332,30 @@ fn system_protected_locations() -> ProtectedLocations {
 impl Environment for SystemEnvironment {
     fn volume_kind(&self, _path: &Path) -> VolumeKind {
         VolumeKind::Fixed
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::normalize_sync_root;
+    use std::{fs, process::Command};
+    use tempfile::TempDir;
+
+    #[test]
+    fn sync_root_normalization_rejects_junction_ancestors() {
+        let fixture = TempDir::new().unwrap();
+        let target = fixture.path().join("target");
+        let junction = fixture.path().join("junction");
+        fs::create_dir_all(target.join("child")).unwrap();
+        assert_eq!(normalize_sync_root(&target), fs::canonicalize(&target).ok());
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(normalize_sync_root(&junction), None);
+        assert_eq!(normalize_sync_root(&junction.join("child")), None);
     }
 }

@@ -582,7 +582,7 @@ mod tests {
         let mut review = Review::default();
         review.update(found_so_far);
         review.set_ticked(&nested, true);
-        assert_eq!(review.tick_state(&nested), TickState::Ticked);
+        assert_eq!(review.tick_state(&nested), TickState::Pending);
 
         review.update(result.build_outputs);
 

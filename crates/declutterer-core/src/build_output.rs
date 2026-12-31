@@ -58,6 +58,7 @@ pub enum BuildOutputPreselection {
 pub enum BuildOutputSelectionBlock {
     CloudOnlyContents,
     SyncStatusUnavailable,
+    IncompleteContents,
 }
 
 impl BuildOutputSelectionBlock {
@@ -65,6 +66,7 @@ impl BuildOutputSelectionBlock {
         match self {
             Self::CloudOnlyContents => "Folder contains cloud-only files or folders",
             Self::SyncStatusUnavailable => "Windows could not report registered sync roots",
+            Self::IncompleteContents => "Folder could not be fully read",
         }
     }
 }
@@ -88,6 +90,8 @@ pub struct BuildOutputCandidate {
     pub is_synced: bool,
     /// A blocked candidate cannot be selected directly or through a parent.
     pub selection_block: Option<BuildOutputSelectionBlock>,
+    /// True only after the scan has fully read this folder.
+    pub contents_complete: bool,
     /// Nearest containing build-output candidate, when this is nested.
     pub parent: Option<PathBuf>,
 }
@@ -328,6 +332,7 @@ pub(crate) struct BuildOutputDiscovery {
     sync_roots: Option<Vec<PathBuf>>,
     /// None while walking or after cancellation, otherwise the paths not read.
     unread_paths: Option<Vec<PathBuf>>,
+    finished: bool,
     /// The project file beside the scan root, which the walk never visits.
     root_project_file: Option<PathBuf>,
     folders: Vec<FoundFolder>,
@@ -361,6 +366,7 @@ impl BuildOutputDiscovery {
             user_profile,
             sync_roots: Some(Vec::new()),
             unread_paths: None,
+            finished: false,
             root_project_file,
             folders: Vec::new(),
             folder_indices: HashMap::new(),
@@ -450,6 +456,7 @@ impl BuildOutputDiscovery {
 
     /// The finished candidate list, largest estimate first.
     pub(crate) fn finish(mut self, cancelled: bool, unread_paths: &[PathBuf]) -> BuildOutputs {
+        self.finished = true;
         if !cancelled {
             self.unread_paths = Some(unread_paths.to_vec());
         }
@@ -577,9 +584,12 @@ impl BuildOutputDiscovery {
                     Some(BuildOutputSelectionBlock::CloudOnlyContents)
                 } else if self.sync_roots.is_none() {
                     Some(BuildOutputSelectionBlock::SyncStatusUnavailable)
+                } else if self.finished && !self.contents_complete(&self.folders[index].path) {
+                    Some(BuildOutputSelectionBlock::IncompleteContents)
                 } else {
                     None
                 },
+                contents_complete: self.contents_complete(&self.folders[index].path),
                 evidence,
                 parent: above[index].map(|outer| self.folders[outer].path.clone()),
             })
@@ -670,6 +680,12 @@ impl BuildOutputDiscovery {
             return Preselection::Incomplete;
         }
         Preselection::Eligible
+    }
+
+    fn contents_complete(&self, path: &Path) -> bool {
+        self.unread_paths
+            .as_ref()
+            .is_some_and(|unread| !unread.iter().any(|entry| paths_overlap(entry, path)))
     }
 
     fn is_synced(&self, path: &Path) -> bool {
@@ -948,7 +964,7 @@ mod tests {
         review.update(discovery.list_if_changed().unwrap());
         review.set_ticked(&parent, true);
         review.set_ticked(&child, false);
-        assert_eq!(review.selected_recovery().logical_bytes, 10);
+        assert_eq!(review.selected_recovery().logical_bytes, 0);
 
         discovery.visit_file(root.join("Cargo.toml"), 1, Some(1), None, None);
         let updated = discovery.list_if_changed().unwrap();
@@ -956,7 +972,7 @@ mod tests {
         review.update(updated);
         assert_eq!(review.candidates().len(), 2);
         assert_eq!(review.tick_state(&child), TickState::Unticked);
-        assert_eq!(review.selected_recovery().logical_bytes, 10);
+        assert_eq!(review.selected_recovery().logical_bytes, 0);
         let finished = discovery.finish(false, &[]);
         review.update(finished.clone());
         assert_eq!(review.tick_state(&child), TickState::Unticked);
@@ -968,5 +984,34 @@ mod tests {
         assert_eq!(review.selected_recovery().logical_bytes, 20);
         review.set_ticked(&parent, true);
         assert_eq!(review.selected_recovery().logical_bytes, 35);
+    }
+
+    #[test]
+    fn pending_ticks_are_blocked_when_a_folder_cannot_be_fully_read() {
+        use crate::BuildOutputSelectionBlock;
+        let root = Path::new("root");
+        let target = root.join("target");
+        for cancelled in [false, true] {
+            let mut discovery = BuildOutputDiscovery::new(
+                root,
+                ProtectedLocations::default(),
+                Some("profile".into()),
+            );
+            discovery.visit_file(target.join("output"), 10, Some(10), None, None);
+            let mut review = Review::default();
+            review.update(discovery.list_if_changed().unwrap());
+            review.set_ticked(&target, true);
+            assert_eq!(review.tick_state(&target), TickState::Pending);
+            assert_eq!(review.selected_recovery().logical_bytes, 0);
+            review.update(discovery.finish(cancelled, &[target.join("unread")]));
+            assert_eq!(review.tick_state(&target), TickState::Unticked);
+            assert_eq!(
+                review.candidates()[0].selection_block,
+                Some(BuildOutputSelectionBlock::IncompleteContents)
+            );
+            review.set_ticked(&target, true);
+            assert_eq!(review.tick_state(&target), TickState::Unticked);
+            assert_eq!(review.selected_recovery().logical_bytes, 0);
+        }
     }
 }
