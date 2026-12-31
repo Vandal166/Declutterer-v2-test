@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     ops::Deref,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use crate::environment::ProtectedLocations;
@@ -627,16 +627,21 @@ impl BuildOutputDiscovery {
     }
 
     fn can_surface(&self, candidate: &Path) -> bool {
+        // A folder candidate would include its entire subtree. Never offer an
+        // ancestor that could remove a protected or locked location with it.
         if self
             .protected_locations
             .locked_roots
             .iter()
-            .any(|protected| candidate.starts_with(protected))
+            .any(|locked| paths_overlap(candidate, locked))
         {
             return false;
         }
         self.protected_locations.roots.iter().all(|protected| {
-            !candidate.starts_with(protected) || self.root.as_path() == protected.as_path()
+            !paths_overlap(candidate, protected)
+                || (path_is_within(candidate, protected)
+                    && path_is_within(&self.root, protected)
+                    && path_is_within(protected, &self.root))
         })
     }
 
@@ -703,11 +708,7 @@ fn relative_first_component<'a>(path: &'a Path, root: &Path) -> Option<&'a std::
     let mut parts = path.components();
     for root_part in root.components() {
         let part = parts.next()?;
-        if !part
-            .as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&root_part.as_os_str().to_string_lossy())
-        {
+        if !same_component(part, root_part) {
             return None;
         }
     }
@@ -717,12 +718,52 @@ fn relative_first_component<'a>(path: &'a Path, root: &Path) -> Option<&'a std::
 fn path_is_within(path: &Path, root: &Path) -> bool {
     let mut parts = path.components();
     root.components().all(|root_part| {
-        parts.next().is_some_and(|part| {
-            part.as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&root_part.as_os_str().to_string_lossy())
-        })
+        parts
+            .next()
+            .is_some_and(|part| same_component(part, root_part))
     })
+}
+
+fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
+    #[cfg(windows)]
+    if let (Component::Prefix(left), Component::Prefix(right)) = (left, right) {
+        use std::path::Prefix;
+        let drive = |prefix| match prefix {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter),
+            _ => None,
+        };
+        if let (Some(left), Some(right)) = (drive(left.kind()), drive(right.kind())) {
+            return left.eq_ignore_ascii_case(&right);
+        }
+    }
+    same_name(left.as_os_str(), right.as_os_str())
+}
+
+fn same_name(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+    let left_text = left.to_string_lossy();
+    let right_text = right.to_string_lossy();
+    if left_text.is_ascii() && right_text.is_ascii() {
+        return left_text.eq_ignore_ascii_case(&right_text);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+        let left: Vec<_> = left.encode_wide().collect();
+        let right: Vec<_> = right.encode_wide().collect();
+        // SAFETY: both UTF-16 slices remain valid for the duration of the call.
+        unsafe { CompareStringOrdinal(&left, &right, true) == CSTR_EQUAL }
+    }
+    #[cfg(not(windows))]
+    {
+        left_text.to_uppercase() == right_text.to_uppercase()
+    }
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    path_is_within(left, right) || path_is_within(right, left)
 }
 
 fn class_for_path(path: &Path) -> Option<BuildOutputClass> {
