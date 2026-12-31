@@ -26,13 +26,26 @@ pub struct DriveInfo {
 }
 
 /// What the core needs to know about the machine. Tests supply their own.
-pub trait Environment {
+pub trait Environment: Send + Sync + 'static {
     /// The kind of volume an absolute path is on. Must not touch the network.
     fn volume_kind(&self, path: &Path) -> VolumeKind;
 
     /// Protected application and system roots recognized on this machine.
     fn protected_locations(&self) -> ProtectedLocations {
         ProtectedLocations::default()
+    }
+
+    /// Roots registered with Windows sync providers.
+    /// None means Windows could not report its registered sync roots.
+    fn sync_roots(&self) -> Option<Vec<PathBuf>> {
+        Some(Vec::new())
+    }
+
+    /// Whether an entry requires fetching data from a remote store. The walker
+    /// supplies Windows directory-entry attributes when already available.
+    /// Callers without those attributes can pass None.
+    fn is_cloud_only(&self, _path: &Path, _attributes: Option<u32>) -> bool {
+        false
     }
 
     /// The user's profile directory, when known.
@@ -132,6 +145,27 @@ impl Environment for SystemEnvironment {
         })
     }
 
+    fn sync_roots(&self) -> Option<Vec<PathBuf>> {
+        system_sync_roots()
+    }
+
+    fn is_cloud_only(&self, path: &Path, attributes: Option<u32>) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        };
+        let attributes = attributes.or_else(|| {
+            std::fs::symlink_metadata(path)
+                .ok()
+                .map(|metadata| metadata.file_attributes())
+        });
+        let remote = FILE_ATTRIBUTE_OFFLINE.0
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
+        attributes.is_some_and(|attributes| attributes & remote != 0)
+    }
+
     fn protected_locations(&self) -> ProtectedLocations {
         system_protected_locations()
     }
@@ -140,6 +174,118 @@ impl Environment for SystemEnvironment {
         let profile = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty())?;
         std::fs::canonicalize(PathBuf::from(profile)).ok()
     }
+}
+
+#[cfg(windows)]
+fn system_sync_roots() -> Option<Vec<PathBuf>> {
+    use windows::{
+        Storage::{
+            IStorageItem,
+            Provider::{
+                IStorageProviderSyncRootManagerStatics, StorageProviderSyncRootInfo,
+                StorageProviderSyncRootManager,
+            },
+        },
+        Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+        core::Interface,
+    };
+
+    // SAFETY: this runs on the scan worker. Balance successful initialization
+    // after all WinRT objects have been released.
+    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+        return None;
+    }
+    let roots = (|| {
+        // The generated static method caches its activation factory across
+        // apartments. Acquire and release it within this apartment instead.
+        let factory = windows::core::imp::load_factory::<
+            StorageProviderSyncRootManager,
+            IStorageProviderSyncRootManagerStatics,
+        >()
+        .ok()?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the factory implements this vtable and raw is a valid output
+        // pointer for the returned IVectorView.
+        unsafe {
+            (Interface::vtable(&factory).GetCurrentSyncRoots)(Interface::as_raw(&factory), &mut raw)
+        }
+        .ok()
+        .ok()?;
+        // SAFETY: the successful call returned an owned IVectorView reference.
+        let registered: windows_collections::IVectorView<StorageProviderSyncRootInfo> =
+            unsafe { windows::core::Type::from_abi(raw) }.ok()?;
+        let mut roots = Vec::new();
+        for index in 0..registered.Size().ok()? {
+            let item = registered
+                .GetAt(index)
+                .ok()?
+                .Path()
+                .ok()?
+                .cast::<IStorageItem>()
+                .ok()?
+                .Path()
+                .ok()?;
+            if item.is_empty() {
+                return None;
+            }
+            // Network roots cannot overlap the local volumes we scan. Never
+            // open them to resolve their spelling.
+            let path = PathBuf::from(item.to_string());
+            match SystemEnvironment.volume_kind(&path) {
+                VolumeKind::Network => continue,
+                VolumeKind::Fixed | VolumeKind::Removable => {
+                    roots.push(normalize_sync_root(&path)?);
+                }
+                VolumeKind::Other => return None,
+            }
+        }
+        Some(roots)
+    })();
+    // SAFETY: matches the successful RoInitialize above.
+    unsafe { RoUninitialize() };
+    roots
+}
+
+/// Resolve registered roots to the same spelling as scan paths. Check every
+/// ancestor first so resolution cannot follow a junction or open a remote
+/// placeholder. An unknown root makes sync status unavailable for the scan.
+#[cfg(windows)]
+fn normalize_sync_root(path: &Path) -> Option<PathBuf> {
+    use std::{
+        os::windows::fs::MetadataExt,
+        path::{Component, Prefix},
+    };
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.reverse();
+    for ancestor in ancestors {
+        let metadata = std::fs::symlink_metadata(ancestor).ok()?;
+        let attributes = metadata.file_attributes();
+        if SystemEnvironment.is_cloud_only(ancestor, Some(attributes)) {
+            return None;
+        }
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            && !crate::walker::reparse_tag(ancestor).is_some_and(crate::walker::is_cloud_tag)
+        {
+            return None;
+        }
+    }
+    let normalized = std::fs::canonicalize(path).ok()?;
+    matches!(
+        SystemEnvironment.volume_kind(&normalized),
+        VolumeKind::Fixed | VolumeKind::Removable
+    )
+    .then_some(normalized)
 }
 
 #[cfg(windows)]
@@ -209,5 +355,30 @@ fn system_protected_locations() -> ProtectedLocations {
 impl Environment for SystemEnvironment {
     fn volume_kind(&self, _path: &Path) -> VolumeKind {
         VolumeKind::Fixed
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::normalize_sync_root;
+    use std::{fs, process::Command};
+    use tempfile::TempDir;
+
+    #[test]
+    fn sync_root_normalization_rejects_junction_ancestors() {
+        let fixture = TempDir::new().unwrap();
+        let target = fixture.path().join("target");
+        let junction = fixture.path().join("junction");
+        fs::create_dir_all(target.join("child")).unwrap();
+        assert_eq!(normalize_sync_root(&target), fs::canonicalize(&target).ok());
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(normalize_sync_root(&junction), None);
+        assert_eq!(normalize_sync_root(&junction.join("child")), None);
     }
 }

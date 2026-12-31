@@ -1236,8 +1236,8 @@ fn a_candidate_ticked_while_the_scan_runs_stays_ticked_in_the_result() {
             ScanEvent::Finished(result) => {
                 assert_eq!(
                     review.tick_state(&node_modules),
-                    TickState::Ticked,
-                    "the folder should be listed and ticked before the scan finishes"
+                    TickState::Pending,
+                    "the folder should be listed with a pending tick before the scan finishes"
                 );
                 review.update(result.build_outputs);
                 finished = true;

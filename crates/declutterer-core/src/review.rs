@@ -12,6 +12,9 @@ use crate::build_output::{BuildOutputPreselection, BuildOutputs, RecoveryEstimat
 pub enum TickState {
     Unticked,
     Ticked,
+    /// The user requested this folder, but its contents are still being read.
+    /// Pending folders are excluded from the actual selection and recovery.
+    Pending,
     /// Included by a ticked ancestor. It can be unticked to preserve its subtree.
     IncludedByParent,
 }
@@ -34,13 +37,18 @@ impl Review {
     /// no longer candidates are dropped, so nothing unseen stays selected.
     pub fn update(&mut self, found: BuildOutputs) {
         let found = found.with_preserved(&self.preserved_rows);
-        self.ticked.retain(|path| found.position(path).is_some());
+        self.ticked.retain(|path| {
+            found
+                .position(path)
+                .is_some_and(|index| found[index].selection_block.is_none())
+        });
         self.excluded.retain(|path| found.position(path).is_some());
         self.preserved_rows
             .retain(|path| found.position(path).is_some());
         self.automatic.retain(|path| {
             let eligible = found.position(path).is_some_and(|index| {
                 found[index].preselection == BuildOutputPreselection::Eligible
+                    && found[index].selection_block.is_none()
             });
             if !eligible {
                 self.ticked.remove(path);
@@ -56,7 +64,10 @@ impl Review {
         let mut eligible: Vec<_> = self
             .found
             .iter()
-            .filter(|candidate| candidate.preselection == BuildOutputPreselection::Eligible)
+            .filter(|candidate| {
+                candidate.preselection == BuildOutputPreselection::Eligible
+                    && candidate.selection_block.is_none()
+            })
             .map(|candidate| candidate.path.clone())
             .collect();
         eligible.sort_by_key(|path| path.components().count());
@@ -83,6 +94,9 @@ impl Review {
         let Some(position) = self.found.position(path) else {
             return;
         };
+        if self.found[position].selection_block.is_some() {
+            return;
+        }
         self.touched.insert(path.to_path_buf());
         self.automatic.remove(path);
         let inherited = self.selected_ancestor(position);
@@ -112,8 +126,12 @@ impl Review {
         let Some(position) = self.found.position(path) else {
             return TickState::Unticked;
         };
-        if self.excluded.contains(path) {
+        if self.found[position].selection_block.is_some() || self.excluded.contains(path) {
             TickState::Unticked
+        } else if !self.found[position].contents_complete
+            && (self.selected_ancestor(position) || self.ticked.contains(path))
+        {
+            TickState::Pending
         } else if self.selected_ancestor(position) {
             TickState::IncludedByParent
         } else if self.ticked.contains(path) {
@@ -136,6 +154,21 @@ impl Review {
         false
     }
 
+    /// Selected folders that reach a sync root. Deleting these also deletes
+    /// their contents from the cloud and other synced devices.
+    pub fn selected_synced_items(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = self
+            .found
+            .iter()
+            .filter(|candidate| {
+                candidate.is_synced && self.tick_state(&candidate.path) == TickState::Ticked
+            })
+            .map(|candidate| candidate.path.clone())
+            .collect();
+        paths.sort();
+        paths
+    }
+
     /// What removing the selection would free. Bytes under both a parent and a
     /// child count once, as does a file with several names. A hard-linked file
     /// counts only when all its names are selected.
@@ -143,7 +176,12 @@ impl Review {
         let selected: Vec<bool> = self
             .found
             .iter()
-            .map(|candidate| self.tick_state(&candidate.path) != TickState::Unticked)
+            .map(|candidate| {
+                matches!(
+                    self.tick_state(&candidate.path),
+                    TickState::Ticked | TickState::IncludedByParent
+                )
+            })
             .collect();
         self.found.recovery(&selected)
     }
