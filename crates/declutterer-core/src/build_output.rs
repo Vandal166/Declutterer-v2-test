@@ -5,7 +5,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::environment::ProtectedLocations;
+use crate::{environment::ProtectedLocations, tool_managed::ToolManagedDisk};
 
 /// A recognized generated-project folder name.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -49,6 +49,7 @@ pub enum BuildOutputPreselection {
     ProtectedLocation,
     SyncedLocation,
     ContainsDatabase,
+    ContainsToolManagedDisk,
     /// The scan has not finished reading the folder, or could not read it fully.
     Incomplete,
 }
@@ -59,6 +60,7 @@ pub enum BuildOutputSelectionBlock {
     CloudOnlyContents,
     SyncStatusUnavailable,
     IncompleteContents,
+    ToolManagedDisk,
 }
 
 impl BuildOutputSelectionBlock {
@@ -67,6 +69,7 @@ impl BuildOutputSelectionBlock {
             Self::CloudOnlyContents => "Folder contains cloud-only files or folders",
             Self::SyncStatusUnavailable => "Windows could not report registered sync roots",
             Self::IncompleteContents => "Folder could not be fully read",
+            Self::ToolManagedDisk => "Folder contains a tool-managed disk",
         }
     }
 }
@@ -329,6 +332,7 @@ pub(crate) struct BuildOutputDiscovery {
     root: PathBuf,
     protected_locations: ProtectedLocations,
     user_profile: Option<PathBuf>,
+    tool_managed_disks: Vec<ToolManagedDisk>,
     sync_roots: Option<Vec<PathBuf>>,
     /// None while walking or after cancellation, otherwise the paths not read.
     unread_paths: Option<Vec<PathBuf>>,
@@ -364,6 +368,7 @@ impl BuildOutputDiscovery {
             root: root.to_path_buf(),
             protected_locations,
             user_profile,
+            tool_managed_disks: Vec::new(),
             sync_roots: Some(Vec::new()),
             unread_paths: None,
             finished: false,
@@ -374,6 +379,17 @@ impl BuildOutputDiscovery {
             hard_linked_files: HashMap::new(),
             changed: false,
         }
+    }
+
+    pub(crate) fn with_tool_managed_disks(mut self, disks: Vec<ToolManagedDisk>) -> Self {
+        self.tool_managed_disks = disks;
+        self
+    }
+
+    fn selection_blocked(&self, path: &Path) -> bool {
+        self.tool_managed_disks
+            .iter()
+            .any(|disk| path_is_within(&disk.path, path))
     }
 
     pub(crate) fn set_sync_roots(&mut self, sync_roots: Option<Vec<PathBuf>>) {
@@ -580,7 +596,9 @@ impl BuildOutputDiscovery {
                 logical_size_differs: alone[index].logical_size_differs,
                 preselection: self.preselection(&self.folders[index], &evidence),
                 is_synced: self.is_synced(&self.folders[index].path),
-                selection_block: if self.folders[index].contains_cloud_only {
+                selection_block: if self.selection_blocked(&self.folders[index].path) {
+                    Some(BuildOutputSelectionBlock::ToolManagedDisk)
+                } else if self.folders[index].contains_cloud_only {
                     Some(BuildOutputSelectionBlock::CloudOnlyContents)
                 } else if self.sync_roots.is_none() {
                     Some(BuildOutputSelectionBlock::SyncStatusUnavailable)
@@ -638,6 +656,9 @@ impl BuildOutputDiscovery {
     ) -> BuildOutputPreselection {
         use BuildOutputPreselection as Preselection;
         let path = &folder.path;
+        if self.selection_blocked(path) {
+            return Preselection::ContainsToolManagedDisk;
+        }
         if self.is_synced(path) {
             return Preselection::SyncedLocation;
         }
@@ -784,6 +805,10 @@ fn relative_first_component<'a>(path: &'a Path, root: &Path) -> Option<&'a std::
     parts.next().map(|part| part.as_os_str())
 }
 
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+    path_is_within(left, right) && path_is_within(right, left)
+}
+
 pub(crate) fn path_is_within(path: &Path, root: &Path) -> bool {
     let mut parts = path.components();
     root.components().all(|root_part| {
@@ -793,7 +818,7 @@ pub(crate) fn path_is_within(path: &Path, root: &Path) -> bool {
     })
 }
 
-fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
+pub(crate) fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
     #[cfg(windows)]
     if let (Component::Prefix(left), Component::Prefix(right)) = (left, right) {
         use std::path::Prefix;

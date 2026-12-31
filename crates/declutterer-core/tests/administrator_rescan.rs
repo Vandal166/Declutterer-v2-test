@@ -18,6 +18,7 @@ fn result(status: ScanStatus, reasons: Vec<SkipReason>) -> ScanResult {
             })
             .collect(),
         build_outputs: Default::default(),
+        tool_managed_disks: Vec::new(),
     }
 }
 

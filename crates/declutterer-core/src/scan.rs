@@ -15,6 +15,7 @@ use crate::{
     build_output::{BuildOutputDiscovery, BuildOutputs},
     elevation::ElevationAvailability,
     environment::{Environment, ProtectedLocations},
+    tool_managed::ToolManagedDisk,
     walker::{SystemWalker, Walker, WalkerItem},
 };
 
@@ -146,6 +147,8 @@ pub struct ScanResult {
     pub status: ScanStatus,
     pub skipped_paths: Vec<SkippedPath>,
     pub build_outputs: BuildOutputs,
+    /// Information only, including disks outside the scan root on the same drive.
+    pub tool_managed_disks: Vec<ToolManagedDisk>,
 }
 
 impl ScanResult {
@@ -191,6 +194,7 @@ impl ScanControl {
 /// A running scan. Dropping it stops event delivery; call `cancel` to stop the
 /// worker while retaining its final partial result.
 pub struct ScanHandle {
+    tool_managed_disks: Vec<ToolManagedDisk>,
     events: Receiver<ScanEvent>,
     control: ScanControl,
     /// Set while a candidate list waits to be read, so that lists cannot pile
@@ -199,6 +203,11 @@ pub struct ScanHandle {
 }
 
 impl ScanHandle {
+    /// Docker and WSL disks on the scanned drive, including outside the scan root.
+    pub fn tool_managed_disks(&self) -> &[ToolManagedDisk] {
+        &self.tool_managed_disks
+    }
+
     pub fn cancel(&self) {
         self.control.cancel();
     }
@@ -232,11 +241,13 @@ pub(crate) fn start(
     protected_locations: ProtectedLocations,
     user_profile: Option<PathBuf>,
     environment: Arc<dyn Environment>,
+    tool_managed_disks: Vec<ToolManagedDisk>,
 ) -> ScanHandle {
     let (events, receiver) = mpsc::channel();
     let worker_control = control.clone();
     let list_waiting = Arc::new(AtomicBool::new(false));
     let worker_list_waiting = Arc::clone(&list_waiting);
+    let worker_disks = tool_managed_disks.clone();
     thread::spawn(move || {
         let sync_roots = environment.sync_roots();
         let walker = SystemWalker::new(environment.clone(), sync_roots.clone().unwrap_or_default());
@@ -248,11 +259,13 @@ pub(crate) fn start(
             &worker_list_waiting,
             protected_locations,
             user_profile,
+            worker_disks,
             sync_roots,
         );
         let _ = events.send(ScanEvent::Finished(result));
     });
     ScanHandle {
+        tool_managed_disks,
         events: receiver,
         control,
         list_waiting,
@@ -267,6 +280,7 @@ fn walk(
     list_waiting: &AtomicBool,
     protected_locations: ProtectedLocations,
     user_profile: Option<PathBuf>,
+    tool_managed_disks: Vec<ToolManagedDisk>,
     sync_roots: Option<Vec<PathBuf>>,
 ) -> ScanResult {
     let mut progress = ScanProgress::default();
@@ -274,7 +288,8 @@ fn walk(
     let mut last_progress = None;
     let mut last_list = None;
     let mut seen_files = HashSet::new();
-    let mut build_outputs = BuildOutputDiscovery::new(&root, protected_locations, user_profile);
+    let mut build_outputs = BuildOutputDiscovery::new(&root, protected_locations, user_profile)
+        .with_tool_managed_disks(tool_managed_disks.clone());
     build_outputs.set_sync_roots(sync_roots);
 
     send_progress(&progress, events, &mut last_progress);
@@ -373,6 +388,7 @@ fn walk(
         status,
         skipped_paths,
         build_outputs,
+        tool_managed_disks,
     }
 }
 
@@ -485,6 +501,7 @@ mod tests {
                 &AtomicBool::new(false),
                 ProtectedLocations::default(),
                 Some(PathBuf::from("profile")),
+                Vec::new(),
                 Some(Vec::new()),
             );
             let mut review = Review::default();
@@ -570,6 +587,7 @@ mod tests {
             &AtomicBool::new(false),
             ProtectedLocations::default(),
             None,
+            Vec::new(),
             Some(Vec::new()),
         );
         let found_so_far = receiver
@@ -601,6 +619,7 @@ mod tests {
             &AtomicBool::new(false),
             ProtectedLocations::default(),
             None,
+            Vec::new(),
             Some(Vec::new()),
         );
         assert_eq!(result.progress.totals.bytes, 73);
