@@ -14,8 +14,8 @@ use declutterer_core::{
     BuildOutputCandidate, BuildOutputEvidence, BuildOutputPreselection, DriveInfo, DriveSpace,
     ElevationAvailability, FolderListing, Refusal, Review, ScanEvent, ScanHandle, ScanPlan,
     ScanProgress, ScanResult, ScanStatus, Session, SkippedPath, SystemEnvironment, TickState,
-    Totals, administrator_elevation_availability, administrator_rescan_root, display_path,
-    request_administrator_rescan,
+    ToolManagedDisk, Totals, administrator_elevation_availability, administrator_rescan_root,
+    display_path, request_administrator_rescan,
 };
 use eframe::egui;
 
@@ -220,6 +220,7 @@ impl App {
                 show_overview(ui, None, progress.skipped, review, *space);
                 show_scrolling_results(ui, |ui| {
                     show_totals(ui, &progress.totals);
+                    show_tool_managed_disks(ui, scan.tool_managed_disks());
                     show_build_outputs(ui, review, true);
                 });
             }
@@ -248,6 +249,7 @@ impl App {
                 show_scrolling_results(ui, |ui| {
                     show_totals(ui, &result.progress.totals);
                     show_skipped_paths(ui, &result.skipped_paths);
+                    show_tool_managed_disks(ui, &result.tool_managed_disks);
                     show_build_outputs(ui, review, false);
                 });
             }
@@ -488,6 +490,30 @@ fn show_scrolling_results(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui
         .show(ui, contents);
 }
 
+fn show_tool_managed_disks(ui: &mut egui::Ui, disks: &[ToolManagedDisk]) {
+    if disks.is_empty() {
+        return;
+    }
+    ui.separator();
+    egui::CollapsingHeader::new("Docker and WSL disks")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.small("Information only. These disks cannot be selected or removed.");
+            for disk in disks {
+                ui.group(|ui| {
+                    ui.strong(display_path(&disk.path));
+                    match disk.allocated_bytes {
+                        Some(bytes) => ui.label(format!("Allocated size: {}", format_size(bytes))),
+                        None => ui.label("Allocated size unavailable"),
+                    };
+                    for (index, step) in disk.shrink_steps().iter().enumerate() {
+                        ui.label(format!("{}. {step}", index + 1));
+                    }
+                });
+            }
+        });
+}
+
 fn show_build_outputs(ui: &mut egui::Ui, review: &mut Review, scanning: bool) {
     ui.separator();
     egui::CollapsingHeader::new("Build outputs")
@@ -559,7 +585,10 @@ fn show_build_output_row(
             display_path(&candidate.path)
         );
         let checkbox = egui::Checkbox::new(&mut ticked, egui::RichText::new(title).strong());
-        if ui.add(checkbox).changed() {
+        if ui
+            .add_enabled(candidate.selection_blocked.is_none(), checkbox)
+            .changed()
+        {
             *toggled = Some((candidate.path.clone(), ticked));
         }
     });
@@ -617,9 +646,15 @@ fn show_build_output_details(
         BuildOutputPreselection::UnknownProfile => "The user profile location is unavailable",
         BuildOutputPreselection::ProtectedLocation => "In or around a protected location",
         BuildOutputPreselection::ContainsDatabase => "Folder contains a database file",
+        BuildOutputPreselection::ContainsToolManagedDisk => {
+            "Folder contains a tool-managed disk and cannot be selected"
+        }
         BuildOutputPreselection::Incomplete => "Folder has not been fully read",
     };
     ui.small(format!("Preselection: {reason}"));
+    if let Some(reason) = &candidate.selection_blocked {
+        ui.label(reason);
+    }
 }
 
 fn with_build_output_indentation(

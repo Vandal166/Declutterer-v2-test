@@ -8,6 +8,7 @@ mod environment;
 mod review;
 mod root;
 mod scan;
+mod tool_managed;
 mod walker;
 
 pub use build_output::{
@@ -27,6 +28,7 @@ pub use scan::{
     ScanControl, ScanEvent, ScanHandle, ScanPhase, ScanProgress, ScanResult, ScanStatus,
     SkipReason, SkippedPath, Totals,
 };
+pub use tool_managed::{ToolManagedDisk, ToolManagedDiskKind};
 
 pub struct Session<E: Environment> {
     environment: E,
@@ -92,6 +94,7 @@ impl<E: Environment> Session<E> {
             control,
             self.environment.protected_locations(),
             self.environment.user_profile(),
+            self.environment.tool_managed_disks(&plan.root),
         )
     }
 }

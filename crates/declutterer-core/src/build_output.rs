@@ -5,7 +5,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::environment::ProtectedLocations;
+use crate::{environment::ProtectedLocations, tool_managed::ToolManagedDisk};
 
 /// A recognized generated-project folder name.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -48,6 +48,7 @@ pub enum BuildOutputPreselection {
     UnknownProfile,
     ProtectedLocation,
     ContainsDatabase,
+    ContainsToolManagedDisk,
     /// The scan has not finished reading the folder, or could not read it fully.
     Incomplete,
 }
@@ -67,6 +68,8 @@ pub struct BuildOutputCandidate {
     pub logical_size_differs: bool,
     pub evidence: BuildOutputEvidence,
     pub preselection: BuildOutputPreselection,
+    /// A reason this folder cannot be selected, even by selecting an ancestor.
+    pub selection_blocked: Option<String>,
     /// Nearest containing build-output candidate, when this is nested.
     pub parent: Option<PathBuf>,
 }
@@ -303,6 +306,7 @@ pub(crate) struct BuildOutputDiscovery {
     root: PathBuf,
     protected_locations: ProtectedLocations,
     user_profile: Option<PathBuf>,
+    tool_managed_disks: Vec<ToolManagedDisk>,
     /// None while walking or after cancellation, otherwise the paths not read.
     unread_paths: Option<Vec<PathBuf>>,
     /// The project file beside the scan root, which the walk never visits.
@@ -336,6 +340,7 @@ impl BuildOutputDiscovery {
             root: root.to_path_buf(),
             protected_locations,
             user_profile,
+            tool_managed_disks: Vec::new(),
             unread_paths: None,
             root_project_file,
             folders: Vec::new(),
@@ -344,6 +349,23 @@ impl BuildOutputDiscovery {
             hard_linked_files: HashMap::new(),
             changed: false,
         }
+    }
+
+    pub(crate) fn with_tool_managed_disks(mut self, disks: Vec<ToolManagedDisk>) -> Self {
+        self.tool_managed_disks = disks;
+        self
+    }
+
+    fn selection_blocked(&self, path: &Path) -> Option<String> {
+        self.tool_managed_disks
+            .iter()
+            .find(|disk| path_is_within(&disk.path, path))
+            .map(|disk| {
+                format!(
+                    "Contains a tool-managed disk at {}",
+                    crate::display_path(&disk.path)
+                )
+            })
     }
 
     pub(crate) fn visit_folder(&mut self, path: PathBuf) {
@@ -536,6 +558,7 @@ impl BuildOutputDiscovery {
                 logical_bytes: alone[index].logical_bytes,
                 approximate_size: alone[index].approximate_size,
                 logical_size_differs: alone[index].logical_size_differs,
+                selection_blocked: self.selection_blocked(&self.folders[index].path),
                 preselection: self.preselection(&self.folders[index], &evidence),
                 evidence,
                 parent: above[index].map(|outer| self.folders[outer].path.clone()),
@@ -585,6 +608,9 @@ impl BuildOutputDiscovery {
     ) -> BuildOutputPreselection {
         use BuildOutputPreselection as Preselection;
         let path = &folder.path;
+        if self.selection_blocked(path).is_some() {
+            return Preselection::ContainsToolManagedDisk;
+        }
         if path == &self.root {
             return Preselection::ScanRoot;
         }
@@ -715,6 +741,10 @@ fn relative_first_component<'a>(path: &'a Path, root: &Path) -> Option<&'a std::
     parts.next().map(|part| part.as_os_str())
 }
 
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+    path_is_within(left, right) && path_is_within(right, left)
+}
+
 fn path_is_within(path: &Path, root: &Path) -> bool {
     let mut parts = path.components();
     root.components().all(|root_part| {
@@ -724,7 +754,7 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
     })
 }
 
-fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
+pub(crate) fn same_component(left: Component<'_>, right: Component<'_>) -> bool {
     #[cfg(windows)]
     if let (Component::Prefix(left), Component::Prefix(right)) = (left, right) {
         use std::path::Prefix;

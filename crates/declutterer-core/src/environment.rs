@@ -46,6 +46,11 @@ pub trait Environment {
         Vec::new()
     }
 
+    /// Docker and WSL disks on the drive containing the scan root.
+    fn tool_managed_disks(&self, _scan_root: &Path) -> Vec<crate::ToolManagedDisk> {
+        Vec::new()
+    }
+
     /// Capacity and free space of the drive holding `root`, a drive root or any
     /// folder on it, when the operating system can read it.
     fn drive_space(&self, _root: &Path) -> Option<DriveSpace> {
@@ -130,6 +135,10 @@ impl Environment for SystemEnvironment {
             capacity_bytes: capacity,
             free_bytes: free,
         })
+    }
+
+    fn tool_managed_disks(&self, scan_root: &Path) -> Vec<crate::ToolManagedDisk> {
+        crate::tool_managed::system_disks(scan_root)
     }
 
     fn protected_locations(&self) -> ProtectedLocations {
