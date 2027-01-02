@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::build_output::{BuildOutputPreselection, BuildOutputs, RecoveryEstimate};
+use crate::{
+    build_output::{BuildOutputPreselection, BuildOutputs, RecoveryEstimate, path_is_within},
+    cleanup::CleanupItem,
+};
 
 /// Whether a candidate is part of the selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +155,28 @@ impl Review {
             }
         }
         false
+    }
+
+    /// Each ticked folder, in list order, with the folders inside it that the
+    /// user unticked to keep.
+    pub(crate) fn cleanup_items(&self) -> Vec<CleanupItem> {
+        self.found
+            .iter()
+            .filter(|candidate| self.tick_state(&candidate.path) == TickState::Ticked)
+            .map(|candidate| {
+                let mut preserved: Vec<_> = self
+                    .excluded
+                    .iter()
+                    .filter(|path| path_is_within(path, &candidate.path))
+                    .cloned()
+                    .collect();
+                preserved.sort();
+                CleanupItem {
+                    candidate: candidate.clone(),
+                    preserved,
+                }
+            })
+            .collect()
     }
 
     /// Selected folders that reach a sync root. Deleting these also deletes

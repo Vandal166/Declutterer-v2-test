@@ -169,7 +169,10 @@ fn list_folders(plan: ScanPlan) -> Result<FolderListing, Refusal> {
 
 /// Check from the drive root down before opening a typed path. Entering a
 /// cloud-only directory can otherwise fetch its contents just to resolve a child.
-fn has_cloud_only_ancestor(path: &Path, environment: &impl Environment) -> bool {
+pub(crate) fn has_cloud_only_ancestor(
+    path: &Path,
+    environment: &(impl Environment + ?Sized),
+) -> bool {
     let mut ancestors: Vec<_> = path.ancestors().collect();
     ancestors.reverse();
     ancestors

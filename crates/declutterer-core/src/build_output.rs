@@ -97,6 +97,8 @@ pub struct BuildOutputCandidate {
     pub contents_complete: bool,
     /// Nearest containing build-output candidate, when this is nested.
     pub parent: Option<PathBuf>,
+    /// Database files the scan found anywhere inside this folder.
+    pub databases: Vec<PathBuf>,
 }
 
 /// An estimate of the space that removing some files would free.
@@ -274,7 +276,7 @@ struct FoundFolder {
     class: BuildOutputClass,
     /// Files with a single name directly inside this candidate's scope.
     single_named: RecoveryEstimate,
-    contains_database: bool,
+    databases: Vec<PathBuf>,
     contains_cloud_only: bool,
 }
 
@@ -405,7 +407,7 @@ impl BuildOutputDiscovery {
 
     pub(crate) fn visit_folder(&mut self, path: PathBuf) {
         if let Some(class) = class_for_path(&path)
-            && self.can_surface(&path)
+            && can_surface(&path, &self.root, &self.protected_locations)
         {
             self.folder_index(&path, class);
         }
@@ -432,7 +434,7 @@ impl BuildOutputDiscovery {
         let containing = self.folders_containing(&path);
         if is_database(&path) {
             for &folder in &containing {
-                self.folders[folder].contains_database = true;
+                self.folders[folder].databases.push(path.clone());
             }
         }
         let estimate = RecoveryEstimate::of_file(logical_size, allocated_size);
@@ -610,6 +612,7 @@ impl BuildOutputDiscovery {
                 contents_complete: self.contents_complete(&self.folders[index].path),
                 evidence,
                 parent: above[index].map(|outer| self.folders[outer].path.clone()),
+                databases: self.folders[index].databases.clone(),
             })
             .collect();
 
@@ -688,7 +691,7 @@ impl BuildOutputDiscovery {
         if in_profile_location {
             return Preselection::ProfileLocation;
         }
-        if folder.contains_database {
+        if !folder.databases.is_empty() {
             return Preselection::ContainsDatabase;
         }
         let Some(unread_paths) = &self.unread_paths else {
@@ -715,25 +718,6 @@ impl BuildOutputDiscovery {
             .is_some_and(|roots| roots.iter().any(|root| paths_overlap(path, root)))
     }
 
-    fn can_surface(&self, candidate: &Path) -> bool {
-        // A folder candidate would include its entire subtree. Never offer an
-        // ancestor that could remove a protected or locked location with it.
-        if self
-            .protected_locations
-            .locked_roots
-            .iter()
-            .any(|locked| paths_overlap(candidate, locked))
-        {
-            return false;
-        }
-        self.protected_locations.roots.iter().all(|protected| {
-            !paths_overlap(candidate, protected)
-                || (path_is_within(candidate, protected)
-                    && path_is_within(&self.root, protected)
-                    && path_is_within(protected, &self.root))
-        })
-    }
-
     fn folder_index(&mut self, path: &Path, class: BuildOutputClass) -> usize {
         if let Some(&index) = self.folder_indices.get(path) {
             return index;
@@ -744,7 +728,7 @@ impl BuildOutputDiscovery {
             path: path.to_path_buf(),
             class,
             single_named: RecoveryEstimate::default(),
-            contains_database: false,
+            databases: Vec::new(),
             contains_cloud_only: false,
         });
         self.folder_indices.insert(path.to_path_buf(), index);
@@ -758,7 +742,7 @@ impl BuildOutputDiscovery {
         let mut folder = path.parent();
         while let Some(path) = folder {
             if let Some(class) = class_for_path(path)
-                && self.can_surface(path)
+                && can_surface(path, &self.root, &self.protected_locations)
             {
                 containing.push(self.folder_index(path, class));
             }
@@ -769,6 +753,30 @@ impl BuildOutputDiscovery {
         }
         containing
     }
+}
+
+/// Whether protection allows `candidate` to be offered, and later removed, by a
+/// scan of `scan_root`.
+pub(crate) fn can_surface(
+    candidate: &Path,
+    scan_root: &Path,
+    protected_locations: &ProtectedLocations,
+) -> bool {
+    // A folder candidate would include its entire subtree. Never offer an
+    // ancestor that could remove a protected or locked location with it.
+    if protected_locations
+        .locked_roots
+        .iter()
+        .any(|locked| paths_overlap(candidate, locked))
+    {
+        return false;
+    }
+    protected_locations.roots.iter().all(|protected| {
+        !paths_overlap(candidate, protected)
+            || (path_is_within(candidate, protected)
+                && path_is_within(scan_root, protected)
+                && path_is_within(protected, scan_root))
+    })
 }
 
 fn is_project_file(path: &Path) -> bool {
@@ -782,7 +790,7 @@ fn is_project_file(path: &Path) -> bool {
     .any(|class| matches_project_file(class, path))
 }
 
-fn is_database(path: &Path) -> bool {
+pub(crate) fn is_database(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     [".db", ".sqlite", ".sqlite3", ".mdf"]
         .iter()
@@ -856,11 +864,11 @@ fn same_name(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     }
 }
 
-fn paths_overlap(left: &Path, right: &Path) -> bool {
+pub(crate) fn paths_overlap(left: &Path, right: &Path) -> bool {
     path_is_within(left, right) || path_is_within(right, left)
 }
 
-fn class_for_path(path: &Path) -> Option<BuildOutputClass> {
+pub(crate) fn class_for_path(path: &Path) -> Option<BuildOutputClass> {
     let name = path.file_name()?.to_string_lossy();
     if name.eq_ignore_ascii_case("target") {
         Some(BuildOutputClass::Target)
@@ -877,7 +885,10 @@ fn class_for_path(path: &Path) -> Option<BuildOutputClass> {
     }
 }
 
-fn matching_project_file_in_parent(parent: &Path, class: BuildOutputClass) -> Option<PathBuf> {
+pub(crate) fn matching_project_file_in_parent(
+    parent: &Path,
+    class: BuildOutputClass,
+) -> Option<PathBuf> {
     fs::read_dir(parent)
         .ok()?
         .filter_map(Result::ok)
