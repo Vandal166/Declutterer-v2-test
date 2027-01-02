@@ -7,8 +7,13 @@ Each route shows a pre-scan summary before the scan starts. The app shows file
 and folder counts and total (logical) size while it scans. You can tick the
 build output folders it finds, during the scan or after it, to see an estimate
 of what removing them would free, shown apart from the drive's actual free
-space. It does not change, move or delete anything, saves nothing between runs
-and sends nothing off the device.
+space.
+
+Once the scan has finished you can permanently delete the ticked folders. This
+bypasses the Recycle Bin. The app asks you to confirm twice, checks each folder
+again just before removing it and reports what happened to each one. It changes
+nothing else, saves nothing between runs and sends nothing off the device. Only
+the Windows build can delete; elsewhere every removal is refused.
 
 ## Run and test
 
@@ -20,7 +25,9 @@ cargo run --release -p declutterer
 cargo test
 ```
 
-Tests build their fixtures in temporary folders and touch nothing else.
+Tests build their fixtures in temporary folders and touch nothing else. The
+deletion tests run on a test machine that refuses any removal outside its own
+temporary folder, and they fail if one is attempted.
 
 - `crates/declutterer-core`: the UI-independent core. The window and the tests
   use the same session interface.

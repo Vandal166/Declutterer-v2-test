@@ -3,8 +3,10 @@
 use std::path::Path;
 
 mod build_output;
+mod cleanup;
 mod elevation;
 mod environment;
+mod removal;
 mod review;
 mod root;
 mod scan;
@@ -14,6 +16,11 @@ mod walker;
 pub use build_output::{
     BuildOutputCandidate, BuildOutputClass, BuildOutputEvidence, BuildOutputPreselection,
     BuildOutputSelectionBlock, BuildOutputs, RecoveryEstimate,
+};
+pub use cleanup::{
+    ApprovedCleanup, CleanupEvent, CleanupHandle, CleanupItem, CleanupMode, CleanupOutcome,
+    CleanupReport, CleanupSkip, CleanupSummary, FinalConfirmation, FirstConfirmation, ItemOutcome,
+    Leftover,
 };
 pub use elevation::{
     ElevationAvailability, administrator_elevation_availability, administrator_rescan_root,
@@ -99,5 +106,36 @@ impl<E: Environment> Session<E> {
             self.environment.clone(),
             self.environment.tool_managed_disks(&plan.root),
         )
+    }
+
+    /// The first confirmation for removing what is ticked, in the mode the user
+    /// chose, or `None` if nothing is ticked. It takes the scan's result, so it
+    /// is only possible once a scan has completed or been cancelled. Nothing is
+    /// removed until both confirmations are given and `clean_up` is called.
+    pub fn request_cleanup(
+        &self,
+        plan: &ScanPlan,
+        result: &ScanResult,
+        review: &Review,
+        mode: CleanupMode,
+    ) -> Option<FirstConfirmation> {
+        let items = review.cleanup_items();
+        (!items.is_empty()).then(|| {
+            FirstConfirmation::new(
+                &plan.root,
+                CleanupSummary {
+                    mode,
+                    items,
+                    estimate: review.selected_recovery(),
+                    partial_results: matches!(result.status, ScanStatus::Partial { .. }),
+                    synced_items: review.selected_synced_items(),
+                },
+            )
+        })
+    }
+
+    /// Re-checks and removes the approved items on a worker thread.
+    pub fn clean_up(&self, approved: ApprovedCleanup) -> CleanupHandle {
+        cleanup::start(self.environment.clone(), approved)
     }
 }

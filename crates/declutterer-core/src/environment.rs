@@ -69,6 +69,12 @@ pub trait Environment: Send + Sync + 'static {
     fn drive_space(&self, _root: &Path) -> Option<DriveSpace> {
         None
     }
+
+    /// Asked immediately before a file, folder or link is removed. The default
+    /// refuses, so nothing is removed on a machine that has not opted in.
+    fn permits_removal(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +158,12 @@ impl Environment for SystemEnvironment {
 
     fn tool_managed_disks(&self, scan_root: &Path) -> Vec<crate::ToolManagedDisk> {
         crate::tool_managed::system_disks(scan_root)
+    }
+
+    /// The core has already re-checked the item. Only the Windows machine opts
+    /// in, as only its removal guards against a folder being swapped mid-way.
+    fn permits_removal(&self, _path: &Path) -> bool {
+        true
     }
 
     fn sync_roots(&self) -> Option<Vec<PathBuf>> {

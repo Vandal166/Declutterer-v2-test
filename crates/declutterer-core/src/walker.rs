@@ -189,7 +189,7 @@ impl Walker for SystemWalker {
 /// Admit only the Windows cloud reparse tags inside a registered sync root.
 /// Unknown tags and failed attribute queries remain skipped.
 #[cfg(windows)]
-fn can_visit_reparse(path: &Path, sync_roots: &[PathBuf]) -> bool {
+pub(crate) fn can_visit_reparse(path: &Path, sync_roots: &[PathBuf]) -> bool {
     sync_roots
         .iter()
         .any(|root| crate::build_output::path_is_within(path, root))

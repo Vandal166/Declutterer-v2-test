@@ -4,18 +4,21 @@
 // No console window behind the app in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cleanup_view;
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use cleanup_view::{Cleanup, CleanupRequest, show_outcome};
 use declutterer_core::{
-    BuildOutputCandidate, BuildOutputEvidence, BuildOutputPreselection, DriveInfo, DriveSpace,
-    ElevationAvailability, FolderListing, Refusal, Review, ScanEvent, ScanHandle, ScanPlan,
-    ScanProgress, ScanResult, ScanStatus, Session, SkippedPath, SystemEnvironment, TickState,
-    ToolManagedDisk, Totals, administrator_elevation_availability, administrator_rescan_root,
-    display_path, request_administrator_rescan,
+    BuildOutputCandidate, BuildOutputEvidence, BuildOutputPreselection, CleanupMode, DriveInfo,
+    DriveSpace, ElevationAvailability, FolderListing, Refusal, Review, ScanEvent, ScanHandle,
+    ScanPlan, ScanProgress, ScanResult, ScanStatus, Session, SkippedPath, SystemEnvironment,
+    TickState, ToolManagedDisk, Totals, administrator_elevation_availability,
+    administrator_rescan_root, display_path, request_administrator_rescan,
 };
 use eframe::egui;
 
@@ -42,6 +45,7 @@ struct App {
     elevation: ElevationAvailability,
 }
 
+#[expect(clippy::large_enum_variant, reason = "there is only ever one Stage")]
 enum Stage {
     /// Waiting for a folder to check.
     Choosing,
@@ -64,9 +68,10 @@ enum Stage {
         plan: ScanPlan,
         result: ScanResult,
         review: Review,
-        /// Read again when the scan finished.
+        /// Read again when the scan finished, and after a cleanup.
         space: Option<DriveSpace>,
         rescan_error: Option<String>,
+        cleanup: Cleanup,
     },
 }
 
@@ -89,6 +94,7 @@ enum NavigationAction {
     Browse(PathBuf),
     Select(PathBuf),
     StartScan,
+    Rescan(ScanPlan),
 }
 
 impl App {
@@ -150,13 +156,30 @@ impl App {
                 result,
                 review,
                 rescan_error: None,
+                cleanup: Cleanup::NotStarted,
             };
         }
     }
 
-    /// The typed or pasted path. Locked while a scan runs.
+    /// Takes whatever a cleanup has sent since the last frame, without waiting.
+    fn receive_cleanup_events(&mut self, ctx: &egui::Context) {
+        let Stage::Finished { cleanup, space, .. } = &mut self.stage else {
+            return;
+        };
+        if let Some(report) = cleanup.receive() {
+            *space = report.space;
+        } else if matches!(cleanup, Cleanup::Running { .. }) {
+            ctx.request_repaint_after(REFRESH);
+        }
+    }
+
+    /// The typed or pasted path. Locked while a scan or a cleanup runs.
     fn folder_field(&mut self, ui: &mut egui::Ui) {
-        let idle = !matches!(self.stage, Stage::Scanning { .. });
+        let idle = match &self.stage {
+            Stage::Scanning { .. } => false,
+            Stage::Finished { cleanup, .. } => !cleanup.is_busy(),
+            _ => true,
+        };
         ui.add_enabled_ui(idle, |ui| {
             ui.label("Folder to scan (type or paste a path):");
             ui.horizontal(|ui| {
@@ -217,11 +240,11 @@ impl App {
                     scan.cancel();
                     *cancel_requested = true;
                 }
-                show_overview(ui, None, progress.skipped, review, *space);
+                show_overview(ui, None, progress.skipped, review, true, *space);
                 show_scrolling_results(ui, |ui| {
                     show_totals(ui, &progress.totals);
                     show_tool_managed_disks(ui, scan.tool_managed_disks());
-                    show_build_outputs(ui, review, true);
+                    show_build_outputs(ui, review, true, &Cleanup::NotStarted);
                 });
             }
             Stage::Finished {
@@ -230,9 +253,11 @@ impl App {
                 review,
                 space,
                 rescan_error,
+                cleanup,
             } => {
                 ui.strong(format!("Finished scanning {}", plan.folder().display()));
-                if result.offers_administrator_rescan(self.elevation) {
+                // It closes the window, which would cut a cleanup short.
+                if !cleanup.is_busy() && result.offers_administrator_rescan(self.elevation) {
                     ui.label("Some paths were inaccessible. An administrator scan may read more.");
                     if ui.button("Rescan as administrator").clicked() {
                         match request_administrator_rescan(plan) {
@@ -245,12 +270,35 @@ impl App {
                     ui.colored_label(ui.visuals().error_fg_color, error.as_str());
                 }
                 let status = Some(result.status);
-                show_overview(ui, status, result.progress.skipped, review, *space);
+                let skipped = result.progress.skipped;
+                let selection = !cleanup.has_started();
+                show_overview(ui, status, skipped, review, selection, *space);
+                let ticked = review
+                    .candidates()
+                    .iter()
+                    .filter(|candidate| review.tick_state(&candidate.path) == TickState::Ticked)
+                    .count();
+                match cleanup.show_controls(ui, ticked) {
+                    Some(CleanupRequest::PermanentDelete) => {
+                        let mode = CleanupMode::PermanentDelete;
+                        if let Some(first) =
+                            self.session.request_cleanup(plan, result, review, mode)
+                        {
+                            *cleanup = Cleanup::First(first);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    Some(CleanupRequest::Rescan) => {
+                        navigation = Some(NavigationAction::Rescan(plan.clone()));
+                        ui.ctx().request_repaint();
+                    }
+                    None => {}
+                }
                 show_scrolling_results(ui, |ui| {
                     show_totals(ui, &result.progress.totals);
                     show_skipped_paths(ui, &result.skipped_paths);
                     show_tool_managed_disks(ui, &result.tool_managed_disks);
-                    show_build_outputs(ui, review, false);
+                    show_build_outputs(ui, review, false, cleanup);
                 });
             }
         }
@@ -290,6 +338,7 @@ impl App {
                     self.stage = Stage::scanning(&self.session, plan);
                 }
             }
+            NavigationAction::Rescan(plan) => self.stage = Stage::scanning(&self.session, plan),
         }
     }
 }
@@ -380,11 +429,15 @@ fn show_folder_browser(ui: &mut egui::Ui, listing: &FolderListing) -> Option<Nav
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_scan_events(ctx);
+        self.receive_cleanup_events(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             self.folder_field(ui);
             ui.separator();
             self.show_stage(ui);
         });
+        if let Stage::Finished { cleanup, .. } = &mut self.stage {
+            *cleanup = std::mem::take(cleanup).show_confirmation(ctx, &self.session);
+        }
     }
 }
 
@@ -420,6 +473,7 @@ fn show_overview(
     status: Option<ScanStatus>,
     skipped: u64,
     review: &Review,
+    show_selection: bool,
     space: Option<DriveSpace>,
 ) {
     ui.separator();
@@ -450,6 +504,22 @@ fn show_overview(
         ));
     }
 
+    if show_selection {
+        show_selected_estimate(ui, review);
+    }
+
+    // Measured on the drive, so it is never combined with the estimate.
+    match space {
+        Some(space) => ui.label(format!(
+            "Actual free space on this drive: {} of {}",
+            format_size(space.free_bytes),
+            format_size(space.capacity_bytes)
+        )),
+        None => ui.label("Actual free space on this drive: unavailable"),
+    };
+}
+
+fn show_selected_estimate(ui: &mut egui::Ui, review: &Review) {
     // One line whatever is ticked: an extra line here would move the rows
     // under the pointer as they are ticked.
     let selected = review.selected_recovery();
@@ -468,16 +538,6 @@ fn show_overview(
     }
     ui.strong(estimate);
     ui.small("A hard-linked file counts only when all its names are ticked.");
-
-    // Measured on the drive, so it is never combined with the estimate.
-    match space {
-        Some(space) => ui.label(format!(
-            "Actual free space on this drive: {} of {}",
-            format_size(space.free_bytes),
-            format_size(space.capacity_bytes)
-        )),
-        None => ui.label("Actual free space on this drive: unavailable"),
-    };
 }
 
 /// Scrolls what is below the overview, so the overview stays in view while
@@ -514,7 +574,7 @@ fn show_tool_managed_disks(ui: &mut egui::Ui, disks: &[ToolManagedDisk]) {
         });
 }
 
-fn show_build_outputs(ui: &mut egui::Ui, review: &mut Review, scanning: bool) {
+fn show_build_outputs(ui: &mut egui::Ui, review: &mut Review, scanning: bool, cleanup: &Cleanup) {
     ui.separator();
     egui::CollapsingHeader::new("Build outputs")
         .default_open(true)
@@ -530,7 +590,7 @@ fn show_build_outputs(ui: &mut egui::Ui, review: &mut Review, scanning: bool) {
             if scanning {
                 ui.small("Listed as found. Sorted by size when the scan finishes.");
             }
-            if let Some((path, ticked)) = show_build_output_tree(ui, review) {
+            if let Some((path, ticked)) = show_build_output_tree(ui, review, cleanup) {
                 review.set_ticked(&path, ticked);
             }
         });
@@ -538,7 +598,11 @@ fn show_build_outputs(ui: &mut egui::Ui, review: &mut Review, scanning: bool) {
 
 /// Draws the candidates, nested ones under their parents, and returns the tick
 /// the user changed, if any.
-fn show_build_output_tree(ui: &mut egui::Ui, review: &Review) -> Option<(PathBuf, bool)> {
+fn show_build_output_tree(
+    ui: &mut egui::Ui,
+    review: &Review,
+    cleanup: &Cleanup,
+) -> Option<(PathBuf, bool)> {
     let mut rows: HashMap<Option<&Path>, Vec<&BuildOutputCandidate>> = HashMap::new();
     for candidate in review.candidates().iter() {
         rows.entry(candidate.parent.as_deref())
@@ -546,13 +610,14 @@ fn show_build_output_tree(ui: &mut egui::Ui, review: &Review) -> Option<(PathBuf
             .push(candidate);
     }
     let mut toggled = None;
-    show_build_output_rows(ui, review, &rows, None, 0, &mut toggled);
+    show_build_output_rows(ui, review, cleanup, &rows, None, 0, &mut toggled);
     toggled
 }
 
 fn show_build_output_rows<'a>(
     ui: &mut egui::Ui,
     review: &'a Review,
+    cleanup: &Cleanup,
     rows: &HashMap<Option<&'a Path>, Vec<&'a BuildOutputCandidate>>,
     parent: Option<&'a Path>,
     depth: usize,
@@ -562,20 +627,24 @@ fn show_build_output_rows<'a>(
         // Rows can move during a scan. An id from the path keeps a click on the
         // folder it was aimed at.
         ui.push_id(&candidate.path, |ui| {
-            show_build_output_row(ui, review, candidate, depth, toggled);
+            show_build_output_row(ui, review, cleanup, candidate, depth, toggled);
         });
-        show_build_output_rows(ui, review, rows, Some(&candidate.path), depth + 1, toggled);
+        let parent = Some(candidate.path.as_path());
+        show_build_output_rows(ui, review, cleanup, rows, parent, depth + 1, toggled);
     }
 }
 
 fn show_build_output_row(
     ui: &mut egui::Ui,
     review: &Review,
+    cleanup: &Cleanup,
     candidate: &BuildOutputCandidate,
     depth: usize,
     toggled: &mut Option<(PathBuf, bool)>,
 ) {
     let state = review.tick_state(&candidate.path);
+    // Ticks are fixed from the first confirmation on. A rescan starts afresh.
+    let locked = !matches!(cleanup, Cleanup::NotStarted);
     with_build_output_indentation(ui, depth, |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         let mut ticked = state != TickState::Unticked;
@@ -586,7 +655,7 @@ fn show_build_output_row(
         );
         let checkbox = egui::Checkbox::new(&mut ticked, egui::RichText::new(title).strong());
         if ui
-            .add_enabled(candidate.selection_block.is_none(), checkbox)
+            .add_enabled(!locked && candidate.selection_block.is_none(), checkbox)
             .changed()
         {
             *toggled = Some((candidate.path.clone(), ticked));
@@ -595,7 +664,12 @@ fn show_build_output_row(
     with_build_output_indentation(ui, depth, |ui| {
         // Lines the details up with the text beside the checkbox.
         ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
-        ui.vertical(|ui| show_build_output_details(ui, candidate, state));
+        ui.vertical(|ui| {
+            if let Some(outcome) = cleanup.outcome_of(&candidate.path) {
+                show_outcome(ui, outcome);
+            }
+            show_build_output_details(ui, candidate, state, locked);
+        });
     });
 }
 
@@ -603,6 +677,7 @@ fn show_build_output_details(
     ui: &mut egui::Ui,
     candidate: &BuildOutputCandidate,
     state: TickState,
+    locked: bool,
 ) {
     if let Some(block) = candidate.selection_block {
         ui.small(format!("Cannot select: {}", block.reason()));
@@ -613,7 +688,7 @@ fn show_build_output_details(
     if state == TickState::Pending {
         ui.small("Selection pending until the folder has been fully read.");
     }
-    if state == TickState::IncludedByParent {
+    if state == TickState::IncludedByParent && !locked {
         ui.small("Included with the folder above. Untick to preserve this folder.");
     }
     let label = if candidate.approximate_size {
@@ -662,6 +737,11 @@ fn show_build_output_details(
         BuildOutputPreselection::Incomplete => "Folder has not been fully read",
     };
     ui.small(format!("Preselection: {reason}"));
+    if !candidate.databases.is_empty()
+        && candidate.preselection != BuildOutputPreselection::ContainsDatabase
+    {
+        ui.small("Also contains a database file.");
+    }
     if let Some(block) = candidate.selection_block {
         ui.label(block.reason());
     }
