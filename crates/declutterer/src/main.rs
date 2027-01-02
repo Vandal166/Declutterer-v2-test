@@ -9,13 +9,13 @@ mod cleanup_view;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cleanup_view::{Cleanup, CleanupRequest, show_outcome};
 use declutterer_core::{
-    BuildOutputCandidate, BuildOutputEvidence, BuildOutputPreselection, CleanupMode, DriveInfo,
-    DriveSpace, ElevationAvailability, FolderListing, Refusal, Review, ScanEvent, ScanHandle,
+    BuildOutputCandidate, BuildOutputEvidence, BuildOutputPreselection, DriveInfo, DriveSpace,
+    ElevationAvailability, FolderListing, RecycleBinStatus, Refusal, Review, ScanEvent, ScanHandle,
     ScanPlan, ScanProgress, ScanResult, ScanStatus, Session, SkippedPath, SystemEnvironment,
     TickState, ToolManagedDisk, Totals, administrator_elevation_availability,
     administrator_rescan_root, display_path, request_administrator_rescan,
@@ -66,6 +66,8 @@ enum Stage {
     },
     Finished {
         plan: ScanPlan,
+        recycle_bin: RecycleBinStatus,
+        recycle_bin_checked: Instant,
         result: ScanResult,
         review: Review,
         /// Read again when the scan finished, and after a cleanup.
@@ -151,6 +153,8 @@ impl App {
         {
             review.update(result.build_outputs.clone());
             self.stage = Stage::Finished {
+                recycle_bin: self.session.recycle_bin_status(&plan),
+                recycle_bin_checked: Instant::now(),
                 space: self.session.volume_space(&plan),
                 plan,
                 result,
@@ -249,12 +253,20 @@ impl App {
             }
             Stage::Finished {
                 plan,
+                recycle_bin,
+                recycle_bin_checked,
                 result,
                 review,
                 space,
                 rescan_error,
                 cleanup,
             } => {
+                let refresh = Duration::from_secs(5);
+                if recycle_bin_checked.elapsed() >= refresh {
+                    *recycle_bin = self.session.recycle_bin_status(plan);
+                    *recycle_bin_checked = Instant::now();
+                }
+                ui.ctx().request_repaint_after(refresh);
                 ui.strong(format!("Finished scanning {}", plan.folder().display()));
                 // It closes the window, which would cut a cleanup short.
                 if !cleanup.is_busy() && result.offers_administrator_rescan(self.elevation) {
@@ -278,13 +290,15 @@ impl App {
                     .iter()
                     .filter(|candidate| review.tick_state(&candidate.path) == TickState::Ticked)
                     .count();
-                match cleanup.show_controls(ui, ticked) {
-                    Some(CleanupRequest::PermanentDelete) => {
-                        let mode = CleanupMode::PermanentDelete;
+                match cleanup.show_controls(ui, ticked, recycle_bin) {
+                    Some(CleanupRequest::Choose(mode)) => {
                         if let Some(first) =
                             self.session.request_cleanup(plan, result, review, mode)
                         {
                             *cleanup = Cleanup::First(first);
+                            ui.ctx().request_repaint();
+                        } else {
+                            *recycle_bin = self.session.recycle_bin_status(plan);
                             ui.ctx().request_repaint();
                         }
                     }

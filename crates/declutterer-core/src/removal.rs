@@ -9,7 +9,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Environment, build_output::same_path, cleanup::Leftover};
+use crate::{
+    CleanupMode, Environment, RecycleBinStatus,
+    build_output::{path_is_within, same_path},
+    cleanup::Leftover,
+};
 
 /// What removing one folder did.
 #[derive(Default)]
@@ -26,11 +30,13 @@ pub(crate) fn remove_folder(
     preserved: &[PathBuf],
     sync_roots: &[PathBuf],
     environment: &dyn Environment,
+    mode: CleanupMode,
 ) -> Removal {
     let mut remover = Remover {
         preserved,
         sync_roots,
         environment,
+        mode,
         removal: Removal::default(),
     };
     remover.folder(folder);
@@ -58,12 +64,31 @@ struct Remover<'a> {
     preserved: &'a [PathBuf],
     sync_roots: &'a [PathBuf],
     environment: &'a dyn Environment,
+    mode: CleanupMode,
     removal: Removal,
 }
 
 impl Remover<'_> {
     /// Removes a folder and what it holds. Returns false if any of it stays.
     fn folder(&mut self, folder: &Path) -> bool {
+        // Keep a complete folder together in the bin. Split only where the
+        // user explicitly kept a nested folder.
+        if self.mode == CleanupMode::MoveToRecycleBin
+            && !self
+                .preserved
+                .iter()
+                .any(|kept| path_is_within(kept, folder))
+        {
+            let mut links = Vec::new();
+            if let Err((path, reason)) = self.inspect(folder, &mut links) {
+                return self.leave(&path, reason);
+            }
+            if self.remove(folder, remove_empty_folder) {
+                self.removal.removed_links.extend(links);
+                return true;
+            }
+            return false;
+        }
         // Held until the contents have been dealt with.
         let held = match hold(folder, self.sync_roots) {
             Ok(held) => held,
@@ -88,6 +113,28 @@ impl Remover<'_> {
         emptied && self.remove(folder, remove_empty_folder)
     }
 
+    /// Check a folder without following links before moving it as one item.
+    fn inspect(&self, folder: &Path, links: &mut Vec<PathBuf>) -> Result<(), (PathBuf, String)> {
+        let error_at = |path: &Path, error: io::Error| (path.to_path_buf(), error.to_string());
+        let _held = hold(folder, self.sync_roots).map_err(|error| error_at(folder, error))?;
+        for entry in fs::read_dir(folder).map_err(|error| error_at(folder, error))? {
+            let path = entry.map_err(|error| error_at(folder, error))?.path();
+            let metadata = fs::symlink_metadata(&path).map_err(|error| error_at(&path, error))?;
+            if !self.environment.permits_removal(&path) {
+                return Err((path, "Removing it was not permitted".into()));
+            }
+            if self.environment.is_cloud_only(&path, attributes(&metadata)) {
+                return Err((path, "It is cloud-only".into()));
+            }
+            if is_link(&path, &metadata, self.sync_roots) {
+                links.push(path);
+            } else if metadata.is_dir() {
+                self.inspect(&path, links)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Returns false if `path`, or anything inside it, stays.
     fn entry(&mut self, path: &Path) -> bool {
         if self.preserved.iter().any(|kept| same_path(kept, path)) {
@@ -110,7 +157,7 @@ impl Remover<'_> {
             } else {
                 self.remove(path, |path| fs::remove_file(path))
             };
-            if removed && metadata.file_type().is_symlink() {
+            if removed {
                 self.removal.removed_links.push(path.to_path_buf());
             }
             return removed;
@@ -127,7 +174,14 @@ impl Remover<'_> {
         if !self.environment.permits_removal(path) {
             return self.leave(path, "Removing it was not permitted");
         }
-        match how(path) {
+        let result = match self.mode {
+            CleanupMode::PermanentDelete => how(path),
+            CleanupMode::MoveToRecycleBin => match self.environment.recycle_bin_status(path) {
+                RecycleBinStatus::Available => self.environment.move_to_recycle_bin(path),
+                RecycleBinStatus::Unavailable(reason) => Err(io::Error::other(reason)),
+            },
+        };
+        match result {
             Ok(()) => {
                 self.removal.removed_any = true;
                 true

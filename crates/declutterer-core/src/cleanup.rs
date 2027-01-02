@@ -27,6 +27,8 @@ use crate::{
 /// How the user chose to remove the ticked items. Nothing is chosen for them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CleanupMode {
+    /// Moves items to the Recycle Bin, with no permanent-delete fallback.
+    MoveToRecycleBin,
     /// Bypasses the Recycle Bin. This is ordinary deletion, not secure erasure.
     PermanentDelete,
 }
@@ -67,7 +69,7 @@ struct Request {
     scan_root: PathBuf,
 }
 
-/// The first of the two confirmations permanent deletion needs.
+/// The confirmation for recycling, or the first of two for permanent deletion.
 #[derive(Debug)]
 pub struct FirstConfirmation(Request);
 
@@ -83,8 +85,18 @@ impl FirstConfirmation {
         &self.0.summary
     }
 
+    /// Advances to the final permanent-delete confirmation.
+    ///
+    /// # Panics
+    /// Panics if this is a Recycle Bin request. Use `confirm_recycle` for it.
     pub fn confirm(self) -> FinalConfirmation {
+        assert_eq!(self.0.summary.mode, CleanupMode::PermanentDelete);
         FinalConfirmation(self.0)
+    }
+
+    /// Approves a Recycle Bin move after its single confirmation.
+    pub fn confirm_recycle(self) -> Option<ApprovedCleanup> {
+        (self.0.summary.mode == CleanupMode::MoveToRecycleBin).then_some(ApprovedCleanup(self.0))
     }
 }
 
@@ -102,7 +114,7 @@ impl FinalConfirmation {
     }
 }
 
-/// Both confirmations were given. `Session::clean_up` acts on this once.
+/// The confirmations required for the chosen mode were given.
 #[derive(Debug)]
 pub struct ApprovedCleanup(Request);
 
@@ -121,6 +133,7 @@ pub enum CleanupSkip {
     CloudOnly(PathBuf),
     NowSynced,
     SyncStatusUnavailable,
+    RecycleBinUnavailable(String),
     Protected,
     ToolManagedDisk(PathBuf),
     NotFullyRead(String),
@@ -151,6 +164,9 @@ impl fmt::Display for CleanupSkip {
             ),
             Self::SyncStatusUnavailable => {
                 f.write_str("Windows could not report registered sync roots")
+            }
+            Self::RecycleBinUnavailable(reason) => {
+                write!(f, "The Recycle Bin is unavailable: {reason}")
             }
             Self::Protected => f.write_str("It now overlaps a protected location"),
             Self::ToolManagedDisk(path) => {
@@ -238,7 +254,7 @@ pub(crate) fn start(environment: Arc<dyn Environment>, approved: ApprovedCleanup
             .items
             .iter()
             .map(|item| {
-                let outcome = clean(&environment, &scan_root, item);
+                let outcome = clean(&environment, &scan_root, item, summary.mode);
                 let _ = events.send(CleanupEvent::Item(outcome.clone()));
                 outcome
             })
@@ -254,9 +270,23 @@ pub(crate) fn start(environment: Arc<dyn Environment>, approved: ApprovedCleanup
 }
 
 /// Re-checks one item and, if it still passes, removes it.
-fn clean(environment: &Arc<dyn Environment>, scan_root: &Path, item: &CleanupItem) -> ItemOutcome {
+fn clean(
+    environment: &Arc<dyn Environment>,
+    scan_root: &Path,
+    item: &CleanupItem,
+    mode: CleanupMode,
+) -> ItemOutcome {
     let path = item.candidate.path.clone();
-    let checked = match check(environment, scan_root, item) {
+    let checked = match if mode == CleanupMode::MoveToRecycleBin {
+        match environment.recycle_bin_status(&path) {
+            crate::RecycleBinStatus::Available => check(environment, scan_root, item),
+            crate::RecycleBinStatus::Unavailable(reason) => {
+                Err(CleanupSkip::RecycleBinUnavailable(reason))
+            }
+        }
+    } else {
+        check(environment, scan_root, item)
+    } {
         Ok(checked) => checked,
         Err(skip) => {
             return ItemOutcome {
@@ -273,6 +303,7 @@ fn clean(environment: &Arc<dyn Environment>, scan_root: &Path, item: &CleanupIte
         &item.preserved,
         &checked.sync_roots,
         environment.as_ref(),
+        mode,
     );
     let outcome = if removal.remaining.is_empty() {
         CleanupOutcome::Removed

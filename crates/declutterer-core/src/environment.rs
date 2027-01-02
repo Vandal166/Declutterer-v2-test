@@ -1,4 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+/// Whether the Recycle Bin can be offered for a path's volume.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RecycleBinStatus {
+    Available,
+    Unavailable(String),
+}
 
 /// Locations whose contents are protected from cleanup discovery.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,6 +39,19 @@ pub struct DriveInfo {
 pub trait Environment: Send + Sync + 'static {
     /// The kind of volume an absolute path is on. Must not touch the network.
     fn volume_kind(&self, path: &Path) -> VolumeKind;
+
+    /// Check the volume's current Recycle Bin settings before offering a move.
+    fn recycle_bin_status(&self, _path: &Path) -> RecycleBinStatus {
+        RecycleBinStatus::Unavailable("The Recycle Bin is unavailable".into())
+    }
+
+    /// Move only to the Recycle Bin. Implementations must never delete on failure.
+    fn move_to_recycle_bin(&self, _path: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The Recycle Bin is unavailable",
+        ))
+    }
 
     /// Protected application and system roots recognized on this machine.
     fn protected_locations(&self) -> ProtectedLocations {
@@ -93,6 +116,14 @@ pub struct SystemEnvironment;
 
 #[cfg(windows)]
 impl Environment for SystemEnvironment {
+    fn recycle_bin_status(&self, path: &Path) -> RecycleBinStatus {
+        crate::recycle_bin::status(path)
+    }
+
+    fn move_to_recycle_bin(&self, path: &Path) -> io::Result<()> {
+        crate::recycle_bin::move_item(path)
+    }
+
     fn volume_kind(&self, path: &Path) -> VolumeKind {
         use std::path::{Component, Prefix};
 

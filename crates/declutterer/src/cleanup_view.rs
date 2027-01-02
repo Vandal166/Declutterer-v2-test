@@ -4,8 +4,9 @@
 use std::path::Path;
 
 use declutterer_core::{
-    CleanupEvent, CleanupHandle, CleanupOutcome, CleanupReport, CleanupSummary, FinalConfirmation,
-    FirstConfirmation, ItemOutcome, Leftover, Session, SystemEnvironment, display_path,
+    CleanupEvent, CleanupHandle, CleanupMode, CleanupOutcome, CleanupReport, CleanupSummary,
+    FinalConfirmation, FirstConfirmation, ItemOutcome, Leftover, RecycleBinStatus, Session,
+    SystemEnvironment, display_path,
 };
 use eframe::egui;
 
@@ -29,7 +30,7 @@ pub enum Cleanup {
 
 /// What the user asked for with the controls under the overview.
 pub enum CleanupRequest {
-    PermanentDelete,
+    Choose(CleanupMode),
     Rescan,
 }
 
@@ -77,14 +78,36 @@ impl Cleanup {
 
     /// The mode button before a cleanup, progress during it and the totals and
     /// rescan offer after it. `ticked` is how many folders would be removed.
-    pub fn show_controls(&self, ui: &mut egui::Ui, ticked: usize) -> Option<CleanupRequest> {
+    pub fn show_controls(
+        &self,
+        ui: &mut egui::Ui,
+        ticked: usize,
+        bin: &RecycleBinStatus,
+    ) -> Option<CleanupRequest> {
         match self {
             Self::NotStarted | Self::First(_) | Self::Final(_) => {
-                let button = egui::Button::new("Permanently delete…");
-                ui.add_enabled(ticked > 0, button)
-                    .on_disabled_hover_text("Tick the folders to delete first")
-                    .clicked()
-                    .then_some(CleanupRequest::PermanentDelete)
+                let mut request = None;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            ticked > 0 && matches!(bin, RecycleBinStatus::Available),
+                            egui::Button::new("Move to Recycle Bin…"),
+                        )
+                        .clicked()
+                    {
+                        request = Some(CleanupRequest::Choose(CleanupMode::MoveToRecycleBin));
+                    }
+                    if ui
+                        .add_enabled(ticked > 0, egui::Button::new("Permanently delete…"))
+                        .clicked()
+                    {
+                        request = Some(CleanupRequest::Choose(CleanupMode::PermanentDelete));
+                    }
+                });
+                if let RecycleBinStatus::Unavailable(reason) = bin {
+                    ui.small(format!("Move to Recycle Bin unavailable. {reason}"));
+                }
+                request
             }
             Self::Running {
                 total, outcomes, ..
@@ -92,7 +115,7 @@ impl Cleanup {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(format!(
-                        "Deleting: {} of {} done",
+                        "Cleaning: {} of {} done",
                         outcomes.len(),
                         folders(*total)
                     ));
@@ -118,7 +141,19 @@ impl Cleanup {
             Self::First(first) => match first_dialog(ctx, first.summary()) {
                 Some(true) => {
                     ctx.request_repaint();
-                    Self::Final(first.confirm())
+                    if first.summary().mode == CleanupMode::MoveToRecycleBin {
+                        let total = first.summary().items.len();
+                        match first.confirm_recycle() {
+                            Some(approved) => Self::Running {
+                                total,
+                                handle: session.clean_up(approved),
+                                outcomes: Vec::new(),
+                            },
+                            None => Self::NotStarted,
+                        }
+                    } else {
+                        Self::Final(first.confirm())
+                    }
                 }
                 Some(false) => Self::NotStarted,
                 None => Self::First(first),
@@ -146,7 +181,12 @@ fn first_dialog(ctx: &egui::Context, summary: &CleanupSummary) -> Option<bool> {
     let mut answer = None;
     let modal = egui::Modal::new(egui::Id::new("first-confirmation")).show(ctx, |ui| {
         ui.set_width(520.0);
-        ui.heading(format!("Permanently delete {count}?"));
+        let recycle = summary.mode == CleanupMode::MoveToRecycleBin;
+        if recycle {
+            ui.heading(format!("Move {count} to Recycle Bin?"));
+        } else {
+            ui.heading(format!("Permanently delete {count}?"));
+        }
         show_estimate(ui, summary);
         scrolling_list(ui, "items", 180.0, |ui| {
             for item in &summary.items {
@@ -168,10 +208,15 @@ fn first_dialog(ctx: &egui::Context, summary: &CleanupSummary) -> Option<bool> {
                 }
             });
         }
-        ui.strong("Deleted items cannot be restored from the Recycle Bin.");
+        if recycle {
+            ui.strong("Items can be recovered from the Recycle Bin. Space comes back only after the bin is emptied.");
+        } else {
+            ui.strong("Deleted items cannot be restored from the Recycle Bin.");
+        }
         ui.small("Each is checked again first, and skipped if it has changed.");
         ui.horizontal(|ui| {
-            if ui.button(format!("Permanently delete {count}")).clicked() {
+            let action = if recycle { format!("Move {count} to Recycle Bin") } else { format!("Permanently delete {count}") };
+            if ui.button(action).clicked() {
                 answer = Some(true);
             }
             if ui.button("Cancel").clicked() {
@@ -215,8 +260,13 @@ fn show_estimate(ui: &mut egui::Ui, summary: &CleanupSummary) {
     } else {
         ""
     };
+    let label = if summary.mode == CleanupMode::MoveToRecycleBin {
+        "Estimated space reclaimable after emptying the Recycle Bin"
+    } else {
+        "Estimated size"
+    };
     ui.label(format!(
-        "Estimated size: {}{approximate}",
+        "{label}: {}{approximate}",
         format_size(summary.estimate.estimated_recoverable_bytes)
     ));
     if summary.partial_results {

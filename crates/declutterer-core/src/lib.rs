@@ -6,6 +6,7 @@ mod build_output;
 mod cleanup;
 mod elevation;
 mod environment;
+mod recycle_bin;
 mod removal;
 mod review;
 mod root;
@@ -27,7 +28,8 @@ pub use elevation::{
     request_administrator_rescan,
 };
 pub use environment::{
-    DriveInfo, DriveSpace, Environment, ProtectedLocations, SystemEnvironment, VolumeKind,
+    DriveInfo, DriveSpace, Environment, ProtectedLocations, RecycleBinStatus, SystemEnvironment,
+    VolumeKind,
 };
 pub use review::{Review, TickState};
 pub use root::{FolderListing, Refusal, ScanPlan, display_path};
@@ -91,6 +93,11 @@ impl<E: Environment> Session<E> {
         self.environment.drive_space(&plan.root)
     }
 
+    /// Whether recycling can be offered for the scanned volume.
+    pub fn recycle_bin_status(&self, plan: &ScanPlan) -> RecycleBinStatus {
+        self.environment.recycle_bin_status(&plan.root)
+    }
+
     pub fn start(&self, plan: &ScanPlan) -> ScanHandle {
         self.start_with_control(plan, ScanControl::new())
     }
@@ -111,7 +118,7 @@ impl<E: Environment> Session<E> {
     /// The first confirmation for removing what is ticked, in the mode the user
     /// chose, or `None` if nothing is ticked. It takes the scan's result, so it
     /// is only possible once a scan has completed or been cancelled. Nothing is
-    /// removed until both confirmations are given and `clean_up` is called.
+    /// removed until the chosen mode is confirmed and `clean_up` is called.
     pub fn request_cleanup(
         &self,
         plan: &ScanPlan,
@@ -120,6 +127,11 @@ impl<E: Environment> Session<E> {
         mode: CleanupMode,
     ) -> Option<FirstConfirmation> {
         let items = review.cleanup_items();
+        if mode == CleanupMode::MoveToRecycleBin
+            && !matches!(self.recycle_bin_status(plan), RecycleBinStatus::Available)
+        {
+            return None;
+        }
         (!items.is_empty()).then(|| {
             FirstConfirmation::new(
                 &plan.root,
