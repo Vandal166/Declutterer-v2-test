@@ -9,14 +9,18 @@ if ($env:USERNAME -ne 'WDAGUtilityAccount' -or
     throw 'This script may only run in the provisioned Windows Sandbox.'
 }
 
+$report = 'C:\RecycleBinVmOutput\results.txt'
+"Recycle Bin Windows Sandbox proof - $(Get-Date -Format o)" | Set-Content -LiteralPath $report
+trap {
+    Add-Content -LiteralPath $report -Value ("Runner failed: " + $_.ToString())
+    break
+}
 $guest = Join-Path $env:TEMP ('declutterer-vm-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $guest | Out-Null
 Copy-Item -LiteralPath 'C:\RecycleBinVmInput\recycle-bin-vm.exe' -Destination $guest
 $env:DECLUTTERER_SANDBOX_TOKEN = [guid]::NewGuid().ToString('N')
 Set-Content -LiteralPath (Join-Path $env:TEMP 'declutterer-sandbox-token.txt') `
     -Value $env:DECLUTTERER_SANDBOX_TOKEN -NoNewline -Encoding ASCII
-$report = 'C:\RecycleBinVmOutput\results.txt'
-"Recycle Bin Windows Sandbox proof — $(Get-Date -Format o)" | Set-Content -LiteralPath $report
 
 function Invoke-Proof([string] $Name) {
     $start = [System.Diagnostics.ProcessStartInfo]::new()

@@ -14,9 +14,13 @@ PowerShell
 ./scripts/recycle-bin-vm/Start-RecycleBinSandbox.ps1
 ```
 
-The runner prints the host output directory under `target/recycle-bin-vm`.
+The runner links the C runtime statically so the executable can start in a
+fresh guest. It prints the host output directory under `target/recycle-bin-vm`
+and waits for the Sandbox window to close.
 Wait for `results.txt` to contain the three test results and the final summary,
-then close Windows Sandbox to discard the guest. The runner first sets the
+then close Windows Sandbox to discard the guest. If no report appears, inspect
+`startup.txt` in the output directory. You can also double-click
+`C:\RecycleBinVmInput\start-proof.cmd` inside the guest to retry. The runner first sets the
 guest system drive's Recycle Bin limit to 1 MB and tests a 16 MB fixture. It
 then restores the original settings for the restore test and finally disables
 recycling for that drive for the disabled-mode test. Settings are restored in

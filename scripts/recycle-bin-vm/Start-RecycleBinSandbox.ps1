@@ -10,7 +10,15 @@ $outputFolder = Join-Path $stage 'output'
 New-Item -ItemType Directory -Path $inputFolder, $outputFolder -Force | Out-Null
 
 Push-Location $repo
+$previousRustFlags = $env:RUSTFLAGS
+$previousEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
+    # Windows Sandbox may not have the Visual C++ runtime installed.
+    if ($null -ne $previousEncodedRustFlags) {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedRustFlags + [char]31 + '-C' + [char]31 + 'target-feature=+crt-static'
+    } else {
+        $env:RUSTFLAGS = ("$previousRustFlags -C target-feature=+crt-static").Trim()
+    }
     $build = & cargo test --locked -p declutterer-core --test recycle_bin_vm --no-run --message-format=json
     if ($LASTEXITCODE -ne 0) { throw 'Building the VM test executable failed.' }
     $executables = @($build | ForEach-Object {
@@ -23,7 +31,10 @@ try {
     if ($executables.Count -ne 1) { throw 'Could not identify the VM test executable.' }
     Copy-Item -LiteralPath $executables[0] -Destination (Join-Path $inputFolder 'recycle-bin-vm.exe')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run-in-sandbox.ps1') -Destination $inputFolder
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'start-proof.cmd') -Destination $inputFolder
 } finally {
+    $env:RUSTFLAGS = $previousRustFlags
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedRustFlags
     Pop-Location
 }
 
@@ -47,10 +58,11 @@ $config = Join-Path $stage 'recycle-bin.wsb'
     </MappedFolder>
   </MappedFolders>
   <LogonCommand>
-    <Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\RecycleBinVmInput\run-in-sandbox.ps1</Command>
+    <Command>cmd.exe /c C:\RecycleBinVmInput\start-proof.cmd</Command>
   </LogonCommand>
 </Configuration>
 "@ | Set-Content -LiteralPath $config -Encoding UTF8
 
 Write-Host "Sandbox results will be written to $outputFolder"
-Start-Process -FilePath $config
+Start-Process -FilePath (Join-Path $env:SystemRoot 'System32/WindowsSandbox.exe') `
+    -ArgumentList ('"' + $config + '"') -WindowStyle Normal -Wait
