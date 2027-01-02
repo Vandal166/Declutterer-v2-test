@@ -1,8 +1,130 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Comment `@coderabbitai configuration` on a PR to see what CodeRabbit resolved.
+
 reviews:
+  # This file replaces the web UI settings, so the profile has to be set here.
+  profile: assertive
+
+  # Noise for a one-person repo whose tickets are local files.
+  poem: false
+  in_progress_fortune: false
+  suggested_labels: false
+  suggested_reviewers: false
+  related_issues: false
+
   auto_review:
     enabled: true
-    auto_incremental_review: true
-    auto_pause_after_reviewed_commits: 0
-    drafts: true
+    # Each review spends the hourly OSS allowance. Push freely, then comment
+    # `@coderabbitai review` when the branch is ready.
+    auto_incremental_review: false
+    drafts: false
     base_branches:
       - ".*"
+
+  path_instructions:
+    - path: "crates/declutterer-core/src/**/*.rs"
+      instructions: |
+        This UI-independent core decides what the user may remove, so treat a
+        wrong candidate, preselection or estimate as a data-loss risk. Check:
+        - Uncertainty fails safe: an unreadable folder, a failed Windows query
+          or unknown sync state never makes an item preselected or selectable.
+        - Path rules compare whole components, ignore case as Windows does, and
+          hold for verbatim (`\\?\`), junction and mounted-folder forms.
+        - Nested reparse points are not followed, and cloud-only file contents
+          are never read.
+        - Sizes use allocated size; overlaps and hard-link aliases count once.
+        - Every `unsafe` block has a true `// SAFETY:` comment. Check buffer
+          sizes, alignment, lifetimes, NUL termination and handle cleanup.
+    - path: "crates/declutterer/src/**/*.rs"
+      instructions: |
+        egui front end. Flag selection, preselection, estimate, confirmation or
+        cleanup rules written here: they belong in `declutterer-core`. Scanning
+        and file work run off the UI thread. Nothing is saved between runs.
+    - path: "crates/declutterer-core/tests/**/*.rs"
+      instructions: |
+        Flag a test that creates, changes or deletes anything outside a
+        temporary folder it created, depends on this machine's real folders or
+        installed tools, or asserts on internals instead of what a user can
+        observe. Tests of the real Recycle Bin must be left out of an ordinary
+        `cargo test`.
+    - path: "spikes/**"
+      instructions: |
+        Throwaway read-only benchmark. Report only code that writes, deletes or
+        reads file contents.
+    - path: "{.scratch,docs}/**/*.md"
+      instructions: |
+        Planning documents. Comment only on contradictions between a ticket, the
+        spec and `CONTEXT.md` (the spec wins over older documents), or a ticket
+        marked resolved with an unmet acceptance box. Leave wording alone.
+
+  pre_merge_checks:
+    # Tickets live in .scratch/, so the linked-issue check has nothing to read.
+    # "Ticket acceptance" below does that job.
+    issue_assessment:
+      mode: "off"
+    custom_checks:
+      - name: "Cleanup safety"
+        mode: error
+        instructions: |
+          Applies to Rust changes under `crates/` that remove, move or overwrite
+          files, or that decide what can be selected or removed. Pass if the PR
+          has none.
+
+          Fail if any of these is possible, and name the code path:
+          - Removal starts without a mode the user chose (neither mode is
+            preselected) and every confirmation: one for Recycle Bin, two for
+            permanent deletion.
+          - A failed or unavailable Recycle Bin move ends in permanent deletion.
+          - Removal follows a link or junction instead of removing the link.
+          - A nested item the user unticked is removed along with its parent.
+          - A duplicate copy is removed while another is meant to remain, before
+            a remaining copy is verified to still match.
+          - An item is removed without first re-checking its path, type and
+            evidence.
+          - A locked folder, tool-managed disk or cloud-only placeholder, or a
+            folder holding a disk or placeholder, can be selected or removed.
+      - name: "Local only, nothing saved"
+        mode: error
+        instructions: |
+          Fail if the PR adds network access, telemetry, log files or app state
+          kept after exit, directly or through a dependency or Cargo feature
+          (such as eframe's `persistence`). Name what adds it. Otherwise pass.
+      - name: "Ticket acceptance"
+        mode: warning
+        instructions: |
+          Find the ticket in `.scratch/declutterer-v2/issues/` that this PR
+          implements, using the number at the start of the branch name, the
+          title, the description and the changed files. Pass if none applies.
+
+          Compare the code with the ticket's acceptance boxes and the spec
+          stories it lists. Fail if the ticket is marked resolved, or a box is
+          ticked, and the code does not do what the box says; if core behaviour
+          it names has no test (the egui layer is checked by hand); or if the PR
+          adds behaviour that neither the ticket nor the spec asks for. List
+          each item.
+
+  tools:
+    # CI runs Clippy on Windows, with the project's toolchain.
+    clippy:
+      enabled: false
+    github-checks:
+      # Windows CI takes about 2 minutes; the default wait is 90 seconds.
+      timeout_ms: 600000
+
+# Path instructions above do not reach test generation, so it gets its own.
+code_generation:
+  unit_tests:
+    path_instructions:
+      - path: "crates/declutterer-core/**/*.rs"
+        instructions: |
+          Test what a user can observe through the public session interface with
+          a fake `Environment`, as `crates/declutterer-core/tests/session.rs`
+          does. Create, change and delete files only inside a `TempDir` the test
+          creates. Never use real user folders or the real Recycle Bin.
+
+knowledge_base:
+  code_guidelines:
+    # AGENTS.md is picked up automatically; these have to be named.
+    filePatterns:
+      - files: "CONTEXT.md, .scratch/*/spec.md"
+        applyTo: "crates/**"

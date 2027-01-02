@@ -48,8 +48,9 @@ pub struct Totals {
 }
 
 /// The current stage of the scan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScanPhase {
+    #[default]
     WalkingFolders,
 }
 
@@ -71,12 +72,6 @@ pub struct ScanProgress {
     pub processed: u64,
     pub skipped: u64,
     pub totals: Totals,
-}
-
-impl Default for ScanPhase {
-    fn default() -> Self {
-        Self::WalkingFolders
-    }
 }
 
 /// Why an entry was not read.
@@ -272,6 +267,7 @@ pub(crate) fn start(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
     root: PathBuf,
     control: &ScanControl,
@@ -416,10 +412,10 @@ fn send_progress(
     events: &Sender<ScanEvent>,
     last_progress: &mut Option<Instant>,
 ) {
-    if last_progress.is_none_or(|sent| sent.elapsed() >= PROGRESS_INTERVAL) {
-        if events.send(ScanEvent::Progress(*progress)).is_ok() {
-            *last_progress = Some(Instant::now());
-        }
+    if last_progress.is_none_or(|sent| sent.elapsed() >= PROGRESS_INTERVAL)
+        && events.send(ScanEvent::Progress(*progress)).is_ok()
+    {
+        *last_progress = Some(Instant::now());
     }
 }
 
