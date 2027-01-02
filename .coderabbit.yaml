@@ -104,6 +104,9 @@ reviews:
           each item.
 
   tools:
+    # CI runs Clippy on Windows, with the project's toolchain.
+    clippy:
+      enabled: false
     github-checks:
       # Windows CI takes about 2 minutes; the default wait is 90 seconds.
       timeout_ms: 600000

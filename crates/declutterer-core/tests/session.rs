@@ -305,7 +305,7 @@ fn sparse_file_reports_allocated_size_and_logical_size() {
         .unwrap();
     unsafe {
         DeviceIoControl(
-            HANDLE(file.as_raw_handle() as *mut std::ffi::c_void),
+            HANDLE(file.as_raw_handle()),
             FSCTL_SET_SPARSE,
             None,
             0,

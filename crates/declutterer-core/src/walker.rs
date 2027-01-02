@@ -249,6 +249,7 @@ pub(crate) fn reparse_tag(path: &Path) -> Option<u32> {
 }
 
 #[cfg(windows)]
+#[allow(clippy::type_complexity)]
 fn fallback_file_metadata(path: &Path) -> Option<(u64, Option<(u64, u64)>, Option<u64>)> {
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,

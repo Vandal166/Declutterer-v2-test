@@ -419,14 +419,14 @@ impl BuildOutputDiscovery {
         file_id: Option<(u64, u64)>,
         hard_link_count: Option<u64>,
     ) {
-        if is_project_file(&path) {
-            if let Some(parent) = path.parent() {
-                self.project_files
-                    .entry(parent.to_path_buf())
-                    .or_default()
-                    .record(path.clone());
-                self.changed = true;
-            }
+        if is_project_file(&path)
+            && let Some(parent) = path.parent()
+        {
+            self.project_files
+                .entry(parent.to_path_buf())
+                .or_default()
+                .record(path.clone());
+            self.changed = true;
         }
 
         let containing = self.folders_containing(&path);
